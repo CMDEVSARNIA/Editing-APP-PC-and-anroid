@@ -1,0 +1,233 @@
+package com.editforge.core.model
+
+import com.editforge.core.sync.Op
+import com.editforge.core.sync.ProjectDoc
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
+import java.util.UUID
+
+/**
+ * Edits one project. Every method turns into field puts ([Op]s) that are applied locally right away
+ * and streamed to the other devices by the sync engine. Undo/redo cover this device's own edits.
+ *
+ * @param commit applies ops locally, saves them and hands them to sync (see [com.editforge.core.Workspace]).
+ */
+class Editor internal constructor(
+    val doc: ProjectDoc,
+    private val device: String,
+    private val nextStamp: () -> com.editforge.core.sync.Stamp,
+    private val commit: (List<Op>) -> Unit,
+) {
+    internal class Change(val entity: String, val field: String, val before: JsonElement, val after: JsonElement)
+    private class Step(val label: String, val changes: List<Change>)
+
+    private val undoStack = ArrayDeque<Step>()
+    private val redoStack = ArrayDeque<Step>()
+
+    val canUndo: Boolean @Synchronized get() = undoStack.isNotEmpty()
+    val canRedo: Boolean @Synchronized get() = redoStack.isNotEmpty()
+    val undoLabel: String? @Synchronized get() = undoStack.lastOrNull()?.label
+
+    inner class Tx internal constructor() {
+        internal val changes = mutableListOf<Change>()
+        fun put(entity: String, field: String, value: JsonElement) {
+            val before = changes.lastOrNull { it.entity == entity && it.field == field }?.after
+                ?: doc.field(entity, field) ?: JsonNull
+            if (before != value) changes += Change(entity, field, before, value)
+        }
+        fun put(entity: String, field: String, value: String?) = put(entity, field, JsonPrimitive(value))
+        fun put(entity: String, field: String, value: Number) = put(entity, field, JsonPrimitive(value))
+        fun put(entity: String, field: String, value: Boolean) = put(entity, field, JsonPrimitive(value))
+    }
+
+    /** Groups puts into one undoable step. */
+    @Synchronized
+    fun <T> edit(label: String, block: Tx.() -> T): T {
+        val tx = Tx()
+        val result = tx.block()
+        if (tx.changes.isNotEmpty()) {
+            emit(tx.changes.map { it.entity to it.field to it.after })
+            undoStack.addLast(Step(label, tx.changes.toList()))
+            if (undoStack.size > 200) undoStack.removeFirst()
+            redoStack.clear()
+        }
+        return result
+    }
+
+    @Synchronized
+    fun undo(): Boolean {
+        val step = undoStack.removeLastOrNull() ?: return false
+        emit(step.changes.asReversed().map { it.entity to it.field to it.before })
+        redoStack.addLast(step)
+        return true
+    }
+
+    @Synchronized
+    fun redo(): Boolean {
+        val step = redoStack.removeLastOrNull() ?: return false
+        emit(step.changes.map { it.entity to it.field to it.after })
+        undoStack.addLast(step)
+        return true
+    }
+
+    private fun emit(puts: List<Pair<Pair<String, String>, JsonElement>>) {
+        var seq = doc.lastSeq(device)
+        commit(puts.map { (key, value) -> Op(device, ++seq, nextStamp(), key.first, key.second, value) })
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    fun snapshot(): Project {
+        val p = doc.entitiesOf("project")[doc.projectId].orEmpty()
+        val media = doc.entitiesOf("media").filterNot { it.value.bool("deleted") }.map { (id, f) ->
+            Media(id, f.str("name") ?: "Media", enumOr(f.str("kind"), MediaKind.VIDEO), f.long("dur") ?: 0,
+                f.long("w")?.toInt() ?: 0, f.long("h")?.toInt() ?: 0, f.str("sha256"))
+        }
+        val clips = doc.entitiesOf("clip").filterNot { it.value.bool("deleted") }.map { (id, f) ->
+            Clip(id, f.str("track") ?: "", f.str("media"), f.str("name") ?: "Clip", f.long("start") ?: 0,
+                f.long("in") ?: 0, f.long("dur") ?: 0, f.double("speed") ?: 1.0, f.double("volume") ?: 1.0, f.str("text"))
+        }.groupBy { it.trackId }
+        val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
+            Track(id, enumOr(f.str("kind"), TrackKind.VIDEO), f.str("name") ?: "Track", f.double("order") ?: 0.0,
+                f.bool("muted"), f.bool("locked"), clips[id].orEmpty().sortedWith(compareBy({ it.startUs }, { it.id })))
+        }.sortedWith(compareBy({ it.order }, { it.id }))
+        return Project(
+            doc.projectId, p.str("name") ?: "Untitled",
+            Canvas(p.long("w")?.toInt() ?: 1080, p.long("h")?.toInt() ?: 1920, p.long("fps")?.toInt() ?: 30),
+            tracks, media,
+        )
+    }
+
+    // ------------------------------------------------------------------ project & tracks
+
+    fun rename(name: String) = edit("Rename project") { put(projectKey, "name", name.trim().ifEmpty { "Untitled" }) }
+
+    fun setCanvas(canvas: Canvas) = edit("Change canvas") {
+        put(projectKey, "w", canvas.width); put(projectKey, "h", canvas.height); put(projectKey, "fps", canvas.fps)
+    }
+
+    fun addTrack(kind: TrackKind, name: String = defaultTrackName(kind)): String = edit("Add track") {
+        val id = newId()
+        val order = (snapshot().tracks.maxOfOrNull { it.order } ?: 0.0) + 1.0
+        put("track:$id", "kind", kind.name); put("track:$id", "name", name); put("track:$id", "order", order)
+        id
+    }
+
+    fun setTrackMuted(trackId: String, muted: Boolean) = edit(if (muted) "Mute track" else "Unmute track") {
+        put("track:$trackId", "muted", muted)
+    }
+
+    fun deleteTrack(trackId: String) = edit("Delete track") {
+        put("track:$trackId", "deleted", true)
+        snapshot().track(trackId)?.clips?.forEach { put("clip:${it.id}", "deleted", true) }
+    }
+
+    // ------------------------------------------------------------------ media & clips
+
+    fun addMedia(name: String, kind: MediaKind, durationUs: Long, width: Int = 0, height: Int = 0, sha256: String? = null): String =
+        edit("Import media") {
+            val id = newId()
+            val k = "media:$id"
+            put(k, "name", name); put(k, "kind", kind.name); put(k, "dur", durationUs)
+            put(k, "w", width); put(k, "h", height); put(k, "sha256", sha256)
+            id
+        }
+
+    fun addClip(trackId: String, startUs: Long, durationUs: Long, mediaId: String? = null, name: String = "Clip",
+                inUs: Long = 0, text: String? = null): String = edit("Add clip") {
+        require(durationUs > 0) { "durationUs must be > 0" }
+        val id = newId()
+        val k = "clip:$id"
+        put(k, "track", trackId); put(k, "media", mediaId); put(k, "name", name)
+        put(k, "start", startUs.coerceAtLeast(0)); put(k, "in", inUs); put(k, "dur", durationUs)
+        put(k, "speed", 1.0); put(k, "volume", 1.0)
+        if (text != null) put(k, "text", text)
+        id
+    }
+
+    fun moveClip(clipId: String, startUs: Long, trackId: String? = null) = edit("Move clip") {
+        put("clip:$clipId", "start", startUs.coerceAtLeast(0))
+        if (trackId != null) put("clip:$clipId", "track", trackId)
+    }
+
+    fun trimClip(clipId: String, startUs: Long, inUs: Long, durationUs: Long) = edit("Trim clip") {
+        require(durationUs > 0) { "durationUs must be > 0" }
+        put("clip:$clipId", "start", startUs.coerceAtLeast(0))
+        put("clip:$clipId", "in", inUs.coerceAtLeast(0))
+        put("clip:$clipId", "dur", durationUs)
+    }
+
+    /** Splits the clip at [atUs] (timeline time). Returns the id of the new right-hand clip, or null if [atUs] is not inside it. */
+    fun splitClip(clipId: String, atUs: Long): String? = edit("Split") {
+        val clip = snapshot().clip(clipId) ?: return@edit null
+        if (atUs <= clip.startUs || atUs >= clip.endUs) return@edit null
+        val leftDur = atUs - clip.startUs
+        val id = newId()
+        val k = "clip:$id"
+        put(k, "track", clip.trackId); put(k, "media", clip.mediaId); put(k, "name", clip.name)
+        put(k, "start", atUs); put(k, "in", clip.inUs + (leftDur * clip.speed).toLong())
+        put(k, "dur", clip.durationUs - leftDur); put(k, "speed", clip.speed); put(k, "volume", clip.volume)
+        if (clip.text != null) put(k, "text", clip.text)
+        put("clip:$clipId", "dur", leftDur)
+        id
+    }
+
+    /** Changes playback speed, keeping the clip's start and the same stretch of source. */
+    fun setSpeed(clipId: String, speed: Double) = edit("Speed") {
+        val clip = snapshot().clip(clipId) ?: return@edit
+        val s = speed.coerceIn(0.1, 100.0)
+        val sourceUs = clip.durationUs * clip.speed
+        put("clip:$clipId", "speed", s)
+        put("clip:$clipId", "dur", (sourceUs / s).toLong().coerceAtLeast(1))
+    }
+
+    fun setVolume(clipId: String, volume: Double) = edit("Volume") { put("clip:$clipId", "volume", volume.coerceIn(0.0, 10.0)) }
+
+    fun setText(clipId: String, text: String) = edit("Edit text") { put("clip:$clipId", "text", text) }
+
+    fun duplicateClip(clipId: String): String? = edit("Duplicate") {
+        val clip = snapshot().clip(clipId) ?: return@edit null
+        val id = newId()
+        val k = "clip:$id"
+        put(k, "track", clip.trackId); put(k, "media", clip.mediaId); put(k, "name", clip.name)
+        put(k, "start", clip.endUs); put(k, "in", clip.inUs); put(k, "dur", clip.durationUs)
+        put(k, "speed", clip.speed); put(k, "volume", clip.volume)
+        if (clip.text != null) put(k, "text", clip.text)
+        id
+    }
+
+    fun deleteClip(clipId: String) = edit("Delete clip") { put("clip:$clipId", "deleted", true) }
+
+    /** Deletes the clip and slides everything after it on the same track left to close the gap. */
+    fun rippleDelete(clipId: String) = edit("Ripple delete") {
+        val p = snapshot()
+        val clip = p.clip(clipId) ?: return@edit
+        put("clip:$clipId", "deleted", true)
+        p.track(clip.trackId)?.clips?.filter { it.startUs >= clip.endUs }?.forEach {
+            put("clip:${it.id}", "start", it.startUs - clip.durationUs)
+        }
+    }
+
+    private val projectKey get() = "project:${doc.projectId}"
+
+    companion object {
+        fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
+        private fun defaultTrackName(kind: TrackKind) = when (kind) {
+            TrackKind.VIDEO -> "Main"; TrackKind.OVERLAY -> "Overlay"; TrackKind.AUDIO -> "Audio"
+            TrackKind.TEXT -> "Text"; TrackKind.EFFECT -> "Effects"
+        }
+    }
+}
+
+private fun Map<String, JsonElement>.prim(key: String) = this[key] as? JsonPrimitive
+internal fun Map<String, JsonElement>.str(key: String): String? = prim(key)?.takeIf { it.isString }?.contentOrNull
+internal fun Map<String, JsonElement>.long(key: String): Long? = prim(key)?.longOrNull ?: prim(key)?.doubleOrNull?.toLong()
+internal fun Map<String, JsonElement>.double(key: String): Double? = prim(key)?.doubleOrNull
+internal fun Map<String, JsonElement>.bool(key: String): Boolean = prim(key)?.booleanOrNull ?: false
+internal inline fun <reified E : Enum<E>> enumOr(name: String?, default: E): E =
+    enumValues<E>().firstOrNull { it.name == name } ?: default
