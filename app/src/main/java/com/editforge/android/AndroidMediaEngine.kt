@@ -218,7 +218,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
      */
     private fun textSequences(p: Project, outW: Int, outH: Int): List<EditedMediaItemSequence> {
         val total = p.durationUs
-        return p.tracks.filter { it.kind == TrackKind.TEXT }.asReversed().mapNotNull { track ->
+        return p.tracks.filter { it.kind == TrackKind.TEXT && !it.hidden }.asReversed().mapNotNull { track ->
             val items = mutableListOf<EditedMediaItem>()
             var at = 0L
             for (c in track.clips.filter { !it.text.isNullOrBlank() }.sortedBy { it.startUs }) {

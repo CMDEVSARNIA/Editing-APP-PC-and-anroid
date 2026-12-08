@@ -9,8 +9,8 @@ and your phone, and an edit on either one shows up on the other right away.
 Part of the Forge family with ClipForge and CarForge: same dark, ember-and-coral look and the same
 Kotlin toolchain.
 
-> **Status: 0.4.** Phase 1 core plus chroma key, camera tracking, and After Effects–style surface
-> tracking with layers pinned to it. Live phone↔PC sync, real video preview, H.264 export and media
+> **Status: 0.5.** Phase 1 core plus unlimited video/text/audio tracks, any canvas ratio, chroma key,
+> camera tracking, and After Effects–style surface tracking with layers pinned to it. Live phone↔PC sync, real video preview, H.264 export and media
 > transfer between devices work. Windows is tested end to end against real FFmpeg; the **Android
 > preview and export compile but have not yet run on a real phone** (see [Not yet](#not-yet-be-aware)).
 > Effects, transitions, captions and AI are later phases. See [Roadmap](#roadmap).
@@ -21,7 +21,8 @@ Kotlin toolchain.
 |---|---|
 | ![Windows editor](design/screens/desktop-editor.png) | <img src="design/screens/phone-editor.png" width="300"> |
 | ![Green screen over a camera-tracked clip](design/screens/desktop-chroma.png) | <img src="design/screens/phone-tracking.png" width="300"> |
-| ![A clip pinned to a tracked surface, with a label following it](design/screens/desktop-surface.png) | |
+| ![A clip pinned to a tracked surface, with a label following it](design/screens/desktop-surface.png) | <img src="design/screens/phone-tracks.png" width="300"> |
+| ![Three video layers, two text and two audio tracks, and the ratio menu](design/screens/desktop-tracks.png) | |
 
 Screenshots are rendered by the real app code in `desktop/src/test` (the phone shot is the shared
 UI at phone size, the same composables the APK runs).
@@ -29,6 +30,18 @@ UI at phone size, the same composables the APK runs).
 ## What works now
 
 - **Projects:** new 9:16, 16:9 or 1:1 projects with Main, Text and Audio tracks; saved on the device.
+- **Ratio (like CapCut's):** the ratio button in the top bar changes the canvas at any time: Original
+  (your footage's shape), 9:16, 16:9, 1:1, 4:5, 3:4, 4:3, 2:1, 2.35:1, 1.85:1. Preview and export
+  follow it. Sizes keep the short side at 1080 px and the long side at most 1920 px, so every
+  hardware encoder takes them (4:5 exports 1080×1350, 2.35:1 exports 1920×818). Clips are re-fitted;
+  positions, text and tracked surfaces keep their place relative to the canvas, and camera-tracked
+  clips re-frame for the new shape.
+- **As many tracks as you want:** video layers, text tracks and audio tracks. **+ Overlay**,
+  **+ Text** and **+ Audio** add at the playhead; when something is already there, the new clip
+  goes on the next free track of that kind, or a new one (like CapCut), and dragging a clip onto
+  another does the same. **+ Track** adds an empty one. Each track header has Mute, Hide, Bring
+  forward / Send backward (which layer is in front) and Delete. The main track stays at the bottom.
+  Every track plays and exports at once: layers composited, text tracks stacked, audio tracks mixed.
 - **Timeline (both apps):** multitrack, CapCut-style fixed center playhead (drag to scrub), tap to
   select, drag a clip to move it (snaps to the playhead and clip edges, can change track), zoom.
 - **Edits:** split at playhead, trim, move, duplicate, delete, ripple delete, speed (0.5×–3×, source
@@ -92,9 +105,11 @@ UI at phone size, the same composables the APK runs).
   (re-track from a better frame instead). Surfaces that leave the frame, get covered, or have no
   texture (a plain white wall) will lose the track.
 - Text is laid out in a box 90% of the canvas wide, so very long lines are cut at the edges.
-- **Android chroma key, camera tracking, surface tracking and pinned layers are untested on a device**, like the rest of the phone's
+- **Android chroma key, camera tracking, surface tracking, pinned layers, extra tracks and new ratios are untested on a device**, like the rest of the phone's
   preview/export. Tracking on the phone reads frames through MediaMetadataRetriever, which is
   noticeably slower than the PC (estimate: 1–2 minutes for a minute of video).
+- A clip that doesn't fill a new ratio is letterboxed in black; CapCut's background fill (blur, colour,
+  image) is not there yet. Export resolution is fixed at the 1080-class size (no 720p/2K/4K choice yet).
 - **No proxies yet:** phones download every file of every project, full size.
 - No effects, transitions, filters, captions or AI yet (Phases 2–3).
 - Sync is LAN-only and **the connection is not encrypted** (the pairing code keeps strangers out, but
@@ -151,7 +166,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow). Next: keyframes, filters, LUTs, color tools, masks, blend modes, transitions, text styles/animations, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio. Next: keyframes, canvas background fill, export resolution choice, filters, LUTs, color tools, masks, blend modes, transitions, text styles/animations, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |

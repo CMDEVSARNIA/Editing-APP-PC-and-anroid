@@ -101,7 +101,7 @@ class Editor internal constructor(
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
             Track(id, enumOr(f.str("kind"), TrackKind.VIDEO), f.str("name") ?: "Track", f.double("order") ?: 0.0,
-                f.bool("muted"), f.bool("locked"), clips[id].orEmpty().sortedWith(compareBy({ it.startUs }, { it.id })))
+                f.bool("muted"), f.bool("locked"), clips[id].orEmpty().sortedWith(compareBy({ it.startUs }, { it.id })), f.bool("hidden"))
         }.sortedWith(compareBy({ it.order }, { it.id }))
         val trackers = doc.entitiesOf("tracker").filterNot { it.value.bool("deleted") }.mapNotNull { (id, f) ->
             val samples = PlaneTracker.decode(f.str("path")) ?: return@mapNotNull null
@@ -122,15 +122,76 @@ class Editor internal constructor(
         put(projectKey, "w", canvas.width); put(projectKey, "h", canvas.height); put(projectKey, "fps", canvas.fps)
     }
 
-    fun addTrack(kind: TrackKind, name: String = defaultTrackName(kind)): String = edit("Add track") {
+    /** Changes the shape of the video (and of the export). Everything on the canvas keeps its relative place. */
+    fun setAspect(rw: Int, rh: Int) = setCanvas(Canvas.forRatio(rw, rh, snapshot().canvas.fps))
+
+    fun addTrack(kind: TrackKind, name: String = nextTrackName(kind)): String = edit("Add track") {
         val id = newId()
         val order = (snapshot().tracks.maxOfOrNull { it.order } ?: 0.0) + 1.0
         put("track:$id", "kind", kind.name); put("track:$id", "name", name); put("track:$id", "order", order)
         id
     }
 
+    /** "Overlay", then "Overlay 2", "Overlay 3"…; a second video track is "Video 2". */
+    private fun nextTrackName(kind: TrackKind): String {
+        val base = defaultTrackName(kind)
+        val names = snapshot().tracks.map { it.name }.toSet()
+        if (base !in names && !(kind == TrackKind.VIDEO && names.isNotEmpty() && snapshot().mainTrack != null)) return base
+        val stem = if (kind == TrackKind.VIDEO) "Video" else base
+        return (2..999).map { "$stem $it" }.first { it !in names }
+    }
+
     fun setTrackMuted(trackId: String, muted: Boolean) = edit(if (muted) "Mute track" else "Unmute track") {
         put("track:$trackId", "muted", muted)
+    }
+
+    fun setTrackHidden(trackId: String, hidden: Boolean) = edit(if (hidden) "Hide track" else "Show track") {
+        put("track:$trackId", "hidden", hidden)
+    }
+
+    /**
+     * Moves a track one layer up (towards the front) or down among the tracks of its group (visual,
+     * text or audio). The main track stays at the bottom. Returns false when it can't move.
+     */
+    fun moveTrack(trackId: String, up: Boolean): Boolean {
+        val p = snapshot()
+        val t = p.track(trackId) ?: return false
+        if (t.id == p.mainTrack?.id) return false
+        val group = p.tracks.filter { if (t.visual) it.visual else it.kind == t.kind }
+        val i = group.indexOfFirst { it.id == trackId }
+        val other = group.getOrNull(if (up) i + 1 else i - 1) ?: return false
+        if (other.id == p.mainTrack?.id) return false
+        edit(if (up) "Move track up" else "Move track down") {
+            put("track:${t.id}", "order", other.order); put("track:${other.id}", "order", t.order)
+        }
+        return true
+    }
+
+    /**
+     * Where a new clip of [kind] spanning [startUs, endUs) goes, CapCut-style: [preferred] if nothing
+     * is there, else the first free track of that kind, else a new track above the others. Clips
+     * never overlap on one track, so every layer stays visible on both platforms.
+     */
+    fun laneFor(kind: TrackKind, startUs: Long, endUs: Long, preferred: String? = null): String {
+        val p = snapshot()
+        val main = p.mainTrack?.id
+        val fits = { t: Track -> t.id != main && !t.locked && t.freeBetween(startUs, endUs) &&
+            (t.kind == kind || (kind == TrackKind.OVERLAY && t.visual)) }
+        preferred?.let { p.track(it) }?.takeIf(fits)?.let { return it.id }
+        return p.tracks.firstOrNull(fits)?.id ?: addTrack(kind)
+    }
+
+    /** The track an imported file of [media] kind lands on, when it was aimed at [trackId]. */
+    fun laneForImport(trackId: String, media: MediaKind, startUs: Long, endUs: Long): String {
+        val p = snapshot()
+        val aimed = p.track(trackId)
+        return when {
+            media == MediaKind.AUDIO -> laneFor(TrackKind.AUDIO, startUs, endUs, trackId.takeIf { aimed?.kind == TrackKind.AUDIO })
+            aimed == null -> laneFor(TrackKind.OVERLAY, startUs, endUs) // NEW_LAYER or a track deleted meanwhile
+            aimed.id == p.mainTrack?.id -> aimed.id // the main track takes clips end to end
+            aimed.visual -> laneFor(TrackKind.OVERLAY, startUs, endUs, aimed.id)
+            else -> laneFor(TrackKind.OVERLAY, startUs, endUs)
+        }
     }
 
     fun deleteTrack(trackId: String) = edit("Delete track") {
@@ -168,6 +229,23 @@ class Editor internal constructor(
     fun moveClip(clipId: String, startUs: Long, trackId: String? = null) = edit("Move clip") {
         put("clip:$clipId", "start", startUs.coerceAtLeast(0))
         if (trackId != null) put("clip:$clipId", "track", trackId)
+    }
+
+    /**
+     * Drag-and-drop: moves the clip to [trackId] at [startUs], or, if another clip is in the way
+     * there, onto the nearest free track of the same kind (a new one if needed). The main track takes it as asked.
+     */
+    fun dropClip(clipId: String, startUs: Long, trackId: String) {
+        val p = snapshot()
+        val c = p.clip(clipId) ?: return
+        val t = p.track(trackId) ?: return
+        val start = startUs.coerceAtLeast(0); val end = start + c.durationUs
+        val clear = t.clips.none { it.id != clipId && it.startUs < end && start < it.endUs }
+        val target = if (clear || t.id == p.mainTrack?.id) t.id
+            else p.tracks.firstOrNull { o -> o.id != p.mainTrack?.id && !o.locked && (if (t.visual) o.visual else o.kind == t.kind) &&
+                o.clips.none { it.id != clipId && it.startUs < end && start < it.endUs } }?.id
+                ?: addTrack(if (t.visual) TrackKind.OVERLAY else t.kind)
+        moveClip(clipId, start, target)
     }
 
     fun trimClip(clipId: String, startUs: Long, inUs: Long, durationUs: Long) = edit("Trim clip") {
@@ -293,6 +371,9 @@ class Editor internal constructor(
         private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep",
             "tx", "ty", "ts", "tr", "parent", "attach")
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
+        /** Aim an import at this to get the first free layer (or audio track), creating one if needed. */
+        const val NEW_LAYER = "new-layer"
+
         private fun defaultTrackName(kind: TrackKind) = when (kind) {
             TrackKind.VIDEO -> "Main"; TrackKind.OVERLAY -> "Overlay"; TrackKind.AUDIO -> "Audio"
             TrackKind.TEXT -> "Text"; TrackKind.EFFECT -> "Effects"

@@ -5,18 +5,19 @@ package com.editforge.core.model
  * these rules, so a project looks the same everywhere:
  * - visual layers stack bottom → top in track order (main video first, overlays above);
  * - text clips draw on top of everything;
- * - every clip on an unmuted video, overlay or audio track contributes its sound.
+ * - every clip on an unmuted video, overlay or audio track contributes its sound;
+ * - hidden tracks draw nothing (a hidden video track still plays its sound unless it is muted).
  */
 object RenderPlan {
     data class Layer(val track: Track, val clip: Clip, val media: Media?)
 
     fun visualLayers(p: Project): List<Layer> =
-        p.tracks.filter { it.kind == TrackKind.VIDEO || it.kind == TrackKind.OVERLAY }
+        p.tracks.filter { it.visual && !it.hidden }
             .flatMap { t -> t.clips.map { Layer(t, it, p.mediaOf(it)) } }
             .filter { it.media?.kind != MediaKind.AUDIO }
 
     fun textClips(p: Project): List<Clip> =
-        p.tracks.filter { it.kind == TrackKind.TEXT }.flatMap { it.clips }.filter { !it.text.isNullOrBlank() }
+        p.tracks.filter { it.kind == TrackKind.TEXT && !it.hidden }.flatMap { it.clips }.filter { !it.text.isNullOrBlank() }
 
     fun audioLayers(p: Project): List<Layer> =
         p.tracks.filter { !it.muted && (it.kind == TrackKind.VIDEO || it.kind == TrackKind.OVERLAY || it.kind == TrackKind.AUDIO) }

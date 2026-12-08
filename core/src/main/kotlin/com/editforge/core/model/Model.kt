@@ -15,18 +15,68 @@ data class Project(
     val durationUs: Long get() = tracks.flatMap { it.clips }.maxOfOrNull { it.endUs } ?: 0L
     fun clip(id: String): Clip? = tracks.firstNotNullOfOrNull { t -> t.clips.firstOrNull { it.id == id } }
     fun track(id: String): Track? = tracks.firstOrNull { it.id == id }
+
+    /** The main track: the bottom video layer, which can't be deleted (CapCut's main track). */
+    val mainTrack: Track? get() = tracks.firstOrNull { it.kind == TrackKind.VIDEO }
+
+    /**
+     * Tracks as the timeline lists them, top to bottom: text (top layer first), video and overlay
+     * layers (top first, main last), then audio.
+     */
+    val displayTracks: List<Track>
+        get() = tracks.filter { it.kind == TrackKind.TEXT }.asReversed() +
+            tracks.filter { it.kind == TrackKind.EFFECT }.asReversed() +
+            tracks.filter { it.visual }.asReversed() +
+            tracks.filter { it.kind == TrackKind.AUDIO }
+
+    /** "Original": the ratio of the main track's first picture, if it has a size. */
+    val originalAspect: Pair<Int, Int>?
+        get() = mainTrack?.clips?.firstNotNullOfOrNull { c -> mediaOf(c)?.takeIf { it.width > 0 && it.height > 0 } }
+            ?.let { it.width to it.height }
 }
 
 data class Canvas(val width: Int, val height: Int, val fps: Int) {
+    /** "9:16", "2.35:1"… for the preset this canvas matches (within 1%), else its size. */
     val aspectLabel: String
-        get() = when (width * 100 / height.coerceAtLeast(1)) {
-            56 -> "9:16"; 177 -> "16:9"; 100 -> "1:1"; 75 -> "3:4"; 133 -> "4:3"; else -> "${width}×$height"
-        }
+        get() = Aspect.PRESETS.firstOrNull { it.matches(width, height) }?.label ?: "${width}×$height"
 
     companion object {
         val Vertical = Canvas(1080, 1920, 30)
         val Landscape = Canvas(1920, 1080, 30)
         val Square = Canvas(1080, 1080, 30)
+
+        /**
+         * The export size for a ratio: the short side 1080 px, the long side at most 1920 (so every
+         * size fits H.264 level 4.2, which all hardware encoders take), both even.
+         */
+        fun forRatio(rw: Int, rh: Int, fps: Int = 30): Canvas {
+            require(rw > 0 && rh > 0)
+            val r = rw.toDouble() / rh
+            var w: Double; var h: Double
+            if (r >= 1) { h = 1080.0; w = h * r; if (w > 1920) { w = 1920.0; h = w / r } }
+            else { w = 1080.0; h = w / r; if (h > 1920) { h = 1920.0; w = h * r } }
+            fun even(v: Double) = (kotlin.math.round(v / 2) * 2).toInt().coerceAtLeast(2)
+            return Canvas(even(w), even(h), fps)
+        }
+    }
+}
+
+/** A canvas shape, as offered in the ratio menu (CapCut's list plus 4:5 for Instagram). */
+data class Aspect(val label: String, val w: Int, val h: Int, val hint: String) {
+    fun matches(width: Int, height: Int) = kotlin.math.abs(width.toDouble() / height - w.toDouble() / h) < 0.01 * w / h
+
+    companion object {
+        val PRESETS = listOf(
+            Aspect("9:16", 9, 16, "TikTok, Reels, Shorts"),
+            Aspect("16:9", 16, 9, "YouTube"),
+            Aspect("1:1", 1, 1, "Square posts"),
+            Aspect("4:5", 4, 5, "Instagram feed"),
+            Aspect("3:4", 3, 4, "Portrait"),
+            Aspect("4:3", 4, 3, "Classic TV"),
+            Aspect("2:1", 2, 1, "Wide"),
+            Aspect("2.35:1", 235, 100, "Cinema"),
+            Aspect("1.85:1", 185, 100, "Film"),
+        )
     }
 }
 
@@ -40,7 +90,12 @@ data class Track(
     val muted: Boolean,
     val locked: Boolean,
     val clips: List<Clip>,
-)
+    /** Hidden tracks are kept but not drawn (visual and text tracks). */
+    val hidden: Boolean = false,
+) {
+    val visual: Boolean get() = kind == TrackKind.VIDEO || kind == TrackKind.OVERLAY
+    fun freeBetween(startUs: Long, endUs: Long) = clips.none { it.startUs < endUs && startUs < it.endUs }
+}
 
 data class Clip(
     val id: String,

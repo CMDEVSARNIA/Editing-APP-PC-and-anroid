@@ -1,6 +1,7 @@
 package com.editforge.desktop
 
 import androidx.compose.ui.graphics.toAwtImage
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithText
@@ -218,6 +219,82 @@ class DesktopUiTest {
             onNodeWithText("Attach to surface", ignoreCase = true).assertExists()
             onNodeWithText("Pin to surface").assertExists()
             shot("desktop-surface", onRoot().captureToImage().toAwtImage())
+        }
+        dir.deleteRecursively()
+    }
+
+    /** The window with any open menus (popups are separate roots), layered in order. */
+    private fun androidx.compose.ui.test.ComposeUiTest.screen(): java.awt.image.BufferedImage {
+        val roots = onAllNodes(androidx.compose.ui.test.isRoot()).fetchSemanticsNodes().indices
+            .map { onAllNodes(androidx.compose.ui.test.isRoot())[it].captureToImage().toAwtImage() }
+        val out = java.awt.image.BufferedImage(roots[0].width, roots[0].height, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+        val g = out.createGraphics(); roots.forEach { g.drawImage(it, 0, 0, null) }; g.dispose()
+        return out
+    }
+
+    private fun layeredProject(app: DesktopApp, dir: File): String {
+        val id = app.workspace.createProject("Layers", com.editforge.core.model.Canvas.Landscape)
+        val e = app.workspace.editor(id)
+        fun make(name: String, vararg args: String) = File(dir, name).also {
+            ff!!.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y") + args + it.path)
+        }
+        val v = arrayOf("-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p")
+        val main = e.snapshot().mainTrack!!.id
+        app.import(id, main, 0, make("Beach.mp4", "-f", "lavfi", "-i", "smptehdbars=s=1280x720:r=30:d=6", *v))
+        app.import(id, com.editforge.core.model.Editor.NEW_LAYER, 500_000, make("Reaction.mp4", "-f", "lavfi", "-i", "testsrc=s=640x640:r=30:d=4", *v))
+        app.import(id, com.editforge.core.model.Editor.NEW_LAYER, 1_000_000, make("Logo.mp4", "-f", "lavfi", "-i", "mandelbrot=s=480x480:r=30", "-t", "3", *v))
+        app.import(id, main, 0, make("Music.m4a", "-f", "lavfi", "-i", "sine=f=220:d=6", "-c:a", "aac"))
+        app.import(id, main, 2_000_000, make("Whoosh.m4a", "-f", "lavfi", "-i", "sine=f=880:d=2", "-c:a", "aac"))
+        val p = e.snapshot()
+        val layers = p.tracks.filter { it.visual && it.id != main }
+        e.setTransform(layers[0].clips.first().id, com.editforge.core.model.Transform(dx = -0.22, dy = -0.12, scale = 0.45))
+        e.setTransform(layers[1].clips.first().id, com.editforge.core.model.Transform(dx = 0.24, dy = 0.14, scale = 0.35))
+        e.addClip(e.laneFor(TrackKind.TEXT, 0, 4_000_000), 0, 4_000_000, text = "SUMMER RECAP")
+        val sub = e.addClip(e.laneFor(TrackKind.TEXT, 1_500_000, 4_500_000), 1_500_000, 3_000_000, text = "day one")
+        e.setTransform(sub, com.editforge.core.model.Transform(dy = -0.55))
+        e.setAspect(4, 5)
+        return id
+    }
+
+    /** Several layers, text and audio tracks, and the ratio menu, on Windows. */
+    @Test fun multipleTracksAndRatioMenu() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui7").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = layeredProject(app, dir)
+            val p = app.workspace.editor(id).snapshot()
+            assertTrue(p.tracks.count { it.kind == TrackKind.TEXT } == 2 && p.tracks.count { it.visual } == 3 &&
+                p.tracks.count { it.kind == TrackKind.AUDIO } == 2)
+            val logo = p.tracks.flatMap { it.clips }.first { it.name == "Logo" }.id
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = logo) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Overlay 2").assertExists()
+            onNodeWithText("Audio 2").assertExists()
+            onNodeWithText("+ Track").assertExists()
+            onNodeWithText("4:5 ▾").performClick()
+            waitForIdle()
+            onNodeWithText("Instagram feed").assertExists()
+            shot("desktop-tracks", screen())
+            onNodeWithText("2.35:1").performClick()
+            waitForIdle()
+            assertTrue(app.workspace.editor(id).snapshot().canvas.aspectLabel == "2.35:1")
+        }
+        dir.deleteRecursively()
+    }
+
+    @Test fun multipleTracksOnThePhoneLayout() = runDesktopComposeUiTest(412, 892) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui8").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = layeredProject(app, dir)
+            app.workspace.editor(id).setAspect(9, 16)
+            val reaction = app.workspace.editor(id).snapshot().tracks.flatMap { it.clips }.first { it.name == "Reaction" }.id
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = reaction) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Overlay 2").performClick()
+            waitForIdle()
+            onNodeWithText("Bring forward").assertExists()
+            shot("phone-tracks", screen())
         }
         dir.deleteRecursively()
     }

@@ -94,6 +94,15 @@ class MainActivity : ComponentActivity() {
                 uris.forEach { uri -> at += importUri(app, id, track, at, uri) }
             }
         }
+        // Music and sound effects: the photo picker can't show audio, so use the documents picker.
+        val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            val id = open ?: return@rememberLauncherForActivityResult
+            val (track, start) = pending ?: return@rememberLauncherForActivityResult
+            lifecycleScope.launch {
+                var at = start
+                uris.forEach { uri -> at += importUri(app, id, track, at, uri) }
+            }
+        }
         val id = open
         if (id == null) {
             HomeScreen(app.workspace, app.hub, logo, onOpen = { open = it }) { ConnectCard(app) }
@@ -102,6 +111,9 @@ class MainActivity : ComponentActivity() {
             EditorScreen(app.workspace, id, app.hub, logo, engine = app.engine, onBack = { app.engine.pause(); open = null }, onImport = { track, at ->
                 pending = track to at
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+            }, onImportAudio = { track, at ->
+                pending = track to at
+                audioPicker.launch(arrayOf("audio/*"))
             })
         }
     }
@@ -117,7 +129,9 @@ class MainActivity : ComponentActivity() {
         val mime = contentResolver.getType(uri).orEmpty()
         val isImage = mime.startsWith("image/")
         val ext = name.substringAfterLast('.', "").lowercase().takeIf { it.length in 1..5 }
-            ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: if (isImage) "jpg" else "mp4"
+            ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: when {
+                isImage -> "jpg"; mime.startsWith("audio/") -> "m4a"; else -> "mp4"
+            }
         val (sha, file) = withContext(Dispatchers.IO) {
             val sha = contentResolver.openInputStream(uri)?.use { app.media.importStream(it, ext) } ?: return@withContext null
             sha to app.media.file(sha)
@@ -145,7 +159,8 @@ class MainActivity : ComponentActivity() {
         }
         val e = app.workspace.editor(projectId)
         val media = e.addMedia(name, kind, durationUs, w, h, sha256 = sha, sizeBytes = file?.length() ?: 0L, ext = ext)
-        e.addClip(trackId, atUs, durationUs, mediaId = media, name = name.substringBeforeLast('.'))
+        // Layers never overlap on one track: a free (or new) one is used, like CapCut.
+        e.addClip(e.laneForImport(trackId, kind, atUs, atUs + durationUs), atUs, durationUs, mediaId = media, name = name.substringBeforeLast('.'))
         return durationUs
     }
 }

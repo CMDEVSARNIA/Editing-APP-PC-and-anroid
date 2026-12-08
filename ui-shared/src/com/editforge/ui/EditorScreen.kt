@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.editforge.core.Workspace
 import com.editforge.core.model.Clip
+import com.editforge.core.model.Editor
 import com.editforge.core.model.Project
 import com.editforge.core.model.TrackKind
 import com.editforge.core.sync.SyncHub
@@ -66,6 +68,8 @@ fun EditorScreen(
     onBack: () -> Unit,
     onImport: (trackId: String, atUs: Long) -> Unit,
     engine: MediaEngine? = null,
+    /** Pick music or sound files (Android needs a different picker); defaults to [onImport]. */
+    onImportAudio: (trackId: String, atUs: Long) -> Unit = onImport,
     /** Clip to select when the editor opens. */
     initialClip: String? = null,
 ) {
@@ -108,31 +112,45 @@ fun EditorScreen(
         delete = { clip?.let { editor.deleteClip(it.id) }; selected = null },
         duplicate = { clip?.let { c -> editor.duplicateClip(c.id)?.let { selected = it } } },
         addText = {
-            val track = project.tracks.firstOrNull { it.kind == TrackKind.TEXT } ?: project.track(editor.addTrack(TrackKind.TEXT))
-            if (track != null) selected = editor.addClip(track.id, playhead, 3_000_000, name = "Text", text = "Your text")
+            // Onto the selected text track if it's free here, else any free text track, else a new one.
+            val track = editor.laneFor(TrackKind.TEXT, playhead, playhead + 3_000_000, clip?.trackId)
+            selected = editor.addClip(track, playhead, 3_000_000, name = "Text", text = "Your text")
         },
         import = {
             val main = project.tracks.firstOrNull { it.kind == TrackKind.VIDEO }
             onImport(main?.id ?: editor.addTrack(TrackKind.VIDEO), main?.clips?.maxOfOrNull { it.endUs } ?: 0L)
         },
         importOverlay = {
-            // Picture-in-picture / green screen: the new clip goes on an overlay track at the playhead.
-            val over = project.tracks.lastOrNull { it.kind == TrackKind.OVERLAY }
-            onImport(over?.id ?: editor.addTrack(TrackKind.OVERLAY), playhead)
+            // Picture-in-picture / green screen: at the playhead on the selected layer, or the first free
+            // layer, or a new one (the platform picks the lane once it knows each file's length).
+            val aimed = clip?.trackId?.takeIf { it != project.mainTrack?.id && project.track(it)?.visual == true }
+            onImport(aimed ?: Editor.NEW_LAYER, playhead)
         },
+        importAudio = {
+            onImportAudio(clip?.trackId?.takeIf { project.track(it)?.kind == TrackKind.AUDIO } ?: Editor.NEW_LAYER, playhead)
+        },
+        setAspect = { w, h -> editor.setAspect(w, h) },
         hasClip = clip != null,
         export = engine?.let { e -> { e.startExport(project) } },
         togglePlay = engine?.let { togglePlay },
         playing = playing,
     )
 
+    val trackActions = TrackActions(
+        add = { editor.addTrack(it) },
+        setMuted = { t, m -> editor.setTrackMuted(t.id, m) },
+        setHidden = { t, h -> editor.setTrackHidden(t.id, h) },
+        move = { t, up -> editor.moveTrack(t.id, up) },
+        delete = { t -> if (clip?.trackId == t.id) selected = null; editor.deleteTrack(t.id) },
+    )
     val timeline = @Composable { mod: Modifier ->
         Timeline(project, playhead, setPlayhead, selected, { selected = it },
-            { id, start, track -> editor.moveClip(id, start, track) }, zoom, mod)
+            { id, start, track -> editor.dropClip(id, start, track) }, zoom, mod, trackActions)
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {
         val wide = maxWidth > 840.dp
+        val timelineMax = maxHeight * 0.42f
         Column(Modifier.fillMaxSize()) {
             TopBar(project, logo, live, peers.isNotEmpty(), wide, actions, onBack)
             if (wide) {
@@ -150,7 +168,7 @@ fun EditorScreen(
                         TextButton(onClick = { zoom = (zoom / 1.5f).coerceAtLeast(8f) }) { Text("−", color = Snow) }
                         TextButton(onClick = { zoom = (zoom * 1.5f).coerceAtMost(600f) }) { Text("+", color = Snow) }
                     }
-                    timeline(Modifier.padding(top = 6.dp))
+                    Box(Modifier.padding(top = 6.dp).heightIn(max = timelineMax).verticalScroll(rememberScrollState())) { timeline(Modifier) }
                 }
             } else {
                 Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), overlay)
@@ -162,7 +180,8 @@ fun EditorScreen(
                     TextButton(onClick = actions.undo, enabled = actions.canUndo) { Text("Undo") }
                     TextButton(onClick = actions.redo, enabled = actions.canRedo) { Text("Redo") }
                 }
-                Column(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(vertical = 8.dp)) { timeline(Modifier) }
+                Box(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(vertical = 8.dp).heightIn(max = 210.dp)
+                    .verticalScroll(rememberScrollState())) { timeline(Modifier.padding(start = 6.dp)) }
                 if (clip != null) inspector(Modifier.fillMaxWidth().height(220.dp))
                 Row(Modifier.fillMaxWidth().background(NightLow).horizontalScroll(rememberScrollState()).padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) { EditTools(actions) }
@@ -225,7 +244,8 @@ private fun ExportSheet(s: ExportState, engine: MediaEngine, modifier: Modifier)
 private class EditActions(
     val canUndo: Boolean, val canRedo: Boolean, val undo: () -> Unit, val redo: () -> Unit,
     val split: () -> Unit, val delete: () -> Unit, val duplicate: () -> Unit,
-    val addText: () -> Unit, val import: () -> Unit, val importOverlay: () -> Unit, val hasClip: Boolean,
+    val addText: () -> Unit, val import: () -> Unit, val importOverlay: () -> Unit, val importAudio: () -> Unit,
+    val setAspect: (Int, Int) -> Unit, val hasClip: Boolean,
     val export: (() -> Unit)?, val togglePlay: (() -> Unit)?, val playing: Boolean,
 )
 
@@ -244,6 +264,7 @@ private fun TopBar(project: Project, logo: Painter, live: String, connected: Boo
             else Text((if (connected) "● " else "") + live, color = if (connected) Teal else Mist, fontSize = 12.sp, maxLines = 1)
         }
         Grow()
+        RatioButton(project, a.setAspect)
         if (wide) {
             LivePill(live, connected)
             QuietButton("Undo", a.undo, a.canUndo)
@@ -258,9 +279,38 @@ private fun EditTools(a: EditActions) {
     QuietButton("+ Media", a.import)
     QuietButton("+ Overlay", a.importOverlay)
     QuietButton("+ Text", a.addText)
+    QuietButton("+ Audio", a.importAudio)
     QuietButton("Split", a.split, a.hasClip)
     QuietButton("Duplicate", a.duplicate, a.hasClip)
     QuietButton("Delete", a.delete, a.hasClip)
+}
+
+/**
+ * CapCut's "Ratio": the canvas shape, which is also the export's. "Original" takes the main
+ * footage's shape. Everything on the canvas keeps its relative place; clips are re-fitted.
+ */
+@Composable
+private fun RatioButton(project: Project, setAspect: (Int, Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        QuietButton(project.canvas.aspectLabel + " ▾", { open = true })
+        androidx.compose.material3.DropdownMenu(open, { open = false }) {
+            project.originalAspect?.let { (w, h) ->
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Column { Text("Original"); Text("Same shape as your footage", color = Mist, fontSize = 11.sp) } },
+                    onClick = { open = false; setAspect(w, h) })
+            }
+            com.editforge.core.model.Aspect.PRESETS.forEach { r ->
+                val current = r.matches(project.canvas.width, project.canvas.height)
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Column {
+                        Text(r.label, color = if (current) EmberTop else Snow, fontWeight = if (current) FontWeight.Bold else FontWeight.Normal)
+                        Text(r.hint, color = Mist, fontSize = 11.sp)
+                    } },
+                    onClick = { open = false; setAspect(r.w, r.h) })
+            }
+        }
+    }
 }
 
 /** The canvas: the platform engine's real frame, text overlays (unless the engine burns them in), and download notices. */
@@ -270,7 +320,7 @@ private fun Preview(
     transfers: Map<String, com.editforge.core.sync.Transfer>, modifier: Modifier,
     overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
 ) {
-    val texts = project.tracks.filter { it.kind == TrackKind.TEXT }.flatMap { it.clips }.filter { playheadUs in it }
+    val texts = project.tracks.filter { it.kind == TrackKind.TEXT && !it.hidden }.flatMap { it.clips }.filter { playheadUs in it }
     val hasVisual = com.editforge.core.model.RenderPlan.topVisualAt(project, playheadUs) != null
     Box(modifier, contentAlignment = Alignment.Center) {
         Box(

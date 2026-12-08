@@ -69,9 +69,8 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
         val durationUs = if (kind == MediaKind.IMAGE) 3_000_000 else probe?.durationUs?.takeIf { it > 0 } ?: 5_000_000
         val sha = media.register(file)
         val m = e.addMedia(file.name, kind, durationUs, probe?.width ?: 0, probe?.height ?: 0, sha, file.length(), ext)
-        // Audio files go on an audio track; everything else where it was asked.
-        val track = if (kind == MediaKind.AUDIO) e.snapshot().tracks.firstOrNull { it.kind == com.editforge.core.model.TrackKind.AUDIO }?.id
-            ?: e.addTrack(com.editforge.core.model.TrackKind.AUDIO) else trackId
+        // Audio goes on an audio track; layers never overlap on one track (a free or new one is used).
+        val track = e.laneForImport(trackId, kind, atUs, atUs + durationUs)
         e.addClip(track, atUs, durationUs, mediaId = m, name = file.nameWithoutExtension)
         return durationUs
     }
