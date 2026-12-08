@@ -436,4 +436,41 @@ class DesktopUiTest {
         }
         dir.deleteRecursively()
     }
+
+    @Test fun withoutFfmpegTheViewerSaysHowToGetIt() = runDesktopComposeUiTest(1440, 900) {
+        val dir = Files.createTempDirectory("ef-ui14").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("New edit", com.editforge.core.model.Canvas.Landscape)
+            setContent { EditForgeTheme(Outfit) {
+                com.editforge.ui.EditorScreen(app.workspace, id, app.hub, logoPainter(), onBack = {}, onImport = { _, _ -> },
+                    engine = null, noEngine = { FfmpegNotice(app) })
+            } }
+            waitForIdle()
+            onNodeWithText("Preview and export need FFmpeg").assertExists()
+            shot("desktop-no-ffmpeg", screen())
+        }
+        dir.deleteRecursively()
+    }
+
+    @Test fun spaceBarPlaysAndPauses() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui15").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val (id, _) = gradedProject(app, dir, com.editforge.core.model.Canvas.Landscape)
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id) } }
+            waitForIdle()
+            fun space() = shortcut(true, androidx.compose.ui.input.key.Key.Spacebar)
+            assertTrue("key up and other keys are ignored", !shortcut(false, androidx.compose.ui.input.key.Key.Spacebar) && !shortcut(true, androidx.compose.ui.input.key.Key.A))
+            assertTrue("space is handled", space())
+            waitForIdle()
+            assertTrue("playing", app.engine!!.playing.value)
+            space(); waitForIdle()
+            assertTrue("paused", !app.engine!!.playing.value)
+            // While typing, Space is a space.
+            com.editforge.ui.EditorKeys.typing = true
+            assertTrue(!space())
+            com.editforge.ui.EditorKeys.typing = false
+        }
+        dir.deleteRecursively()
+    }
 }

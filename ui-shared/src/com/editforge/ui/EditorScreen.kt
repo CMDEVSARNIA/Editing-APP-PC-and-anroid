@@ -1,5 +1,8 @@
 package com.editforge.ui
 
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -78,6 +81,8 @@ fun EditorScreen(
     initialClip: String? = null,
     /** The inspector tab to open on (screenshots and tests). */
     initialTab: InspectorTab? = null,
+    /** Shown in the viewer while there is no [engine] (e.g. the PC has no FFmpeg yet): what's wrong and how to fix it. */
+    noEngine: (@Composable () -> Unit)? = null,
 ) {
     val revision by workspace.revision.collectAsState()
     val peers by hub.peers.collectAsState()
@@ -93,6 +98,9 @@ fun EditorScreen(
     LaunchedEffect(project, playhead, playing) { if (!playing) engine?.seek(project, playhead) }
     val setPlayhead: (Long) -> Unit = { t -> if (playing) engine?.pause(); playhead = t }
     val togglePlay: () -> Unit = { if (playing) engine?.pause() else engine?.play(project, playhead) }
+    // Space bar (the desktop window forwards it): always the current project, playhead and state.
+    SideEffect { EditorKeys.togglePlay = if (engine != null) togglePlay else null }
+    DisposableEffect(Unit) { onDispose { EditorKeys.togglePlay = null; EditorKeys.typing = false } }
     val missing = remember(project, revision) { engine?.missing(project).orEmpty() }
     var selected by remember { mutableStateOf(initialClip) }
     var zoom by remember { mutableFloatStateOf(60f) }
@@ -176,7 +184,7 @@ fun EditorScreen(
             TopBar(project, logo, live, peers.isNotEmpty(), wide, actions, onBack)
             if (wide) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
-                    Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay)
+                    Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay, noEngine)
                     inspector(Modifier.width(300.dp).fillMaxHeight())
                 }
                 Column(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -192,7 +200,7 @@ fun EditorScreen(
                     Box(Modifier.padding(top = 6.dp).heightIn(max = timelineMax).verticalScroll(rememberScrollState())) { timeline(Modifier) }
                 }
             } else {
-                Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), overlay)
+                Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), overlay, noEngine)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(formatTime(playhead) + " / " + formatTime(project.durationUs), color = Mist, fontSize = 12.sp)
                     Grow()
@@ -340,6 +348,7 @@ private fun Preview(
     project: Project, playheadUs: Long, engine: MediaEngine?, missing: List<com.editforge.core.model.Media>,
     transfers: Map<String, com.editforge.core.sync.Transfer>, modifier: Modifier,
     overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
+    noEngine: (@Composable () -> Unit)? = null,
 ) {
     val texts = project.tracks.filter { it.kind == TrackKind.TEXT && !it.hidden }.flatMap { it.clips }.filter { playheadUs in it }
     val hasVisual = com.editforge.core.model.RenderPlan.topVisualAt(project, playheadUs) != null
@@ -350,12 +359,19 @@ private fun Preview(
             contentAlignment = Alignment.Center,
         ) {
             engine?.Frame(project, playheadUs, Modifier.fillMaxSize())
-            if (!hasVisual && texts.isEmpty()) Text("Nothing at this point.\nAdd media to start.", color = Mist, textAlign = TextAlign.Center, fontSize = 13.sp)
+            if (engine == null && noEngine != null) noEngine()
+            else if (!hasVisual && texts.isEmpty()) Text("Nothing at this point.\nAdd media to start.", color = Mist, textAlign = TextAlign.Center, fontSize = 13.sp)
             if (engine == null || !engine.drawsText) texts.forEach { t ->
                 Text(t.text.orEmpty(), color = Snow, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 48.dp, start = 12.dp, end = 12.dp))
             }
             overlay()
+            val problem by (engine?.problem ?: remember { kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }).collectAsState()
+            problem?.let {
+                Text(it, color = Snow, fontSize = 12.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xCC5A1A10)).padding(horizontal = 10.dp, vertical = 6.dp))
+            }
             if (missing.isNotEmpty()) {
                 val t = missing.firstNotNullOfOrNull { m -> m.sha256?.let { transfers[it] } }
                 val label = if (t != null && t.total > 0) "Getting ${t.name} from your other device · ${(t.received * 100 / t.total)}%"
@@ -401,7 +417,8 @@ private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.
         tabs()
         if (kind == TrackKind.TEXT) {
             var text by remember(clip.id) { mutableStateOf(clip.text.orEmpty()) }
-            OutlinedTextField(text, { text = it; editor.setText(clip.id, it) }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(text, { text = it; editor.setText(clip.id, it) }, label = { Text("Text") },
+                modifier = Modifier.fillMaxWidth().onFocusChanged { EditorKeys.typing = it.isFocused })
             extra(clip)
         } else {
             if (basics) SpeedAndVolume(clip, editor)

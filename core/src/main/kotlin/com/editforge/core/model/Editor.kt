@@ -229,6 +229,13 @@ class Editor internal constructor(
             id
         }
 
+    /** Corrects a file's length and picture size once they are known (e.g. it was imported before the PC could read it). */
+    fun setMediaInfo(mediaId: String, durationUs: Long, width: Int, height: Int) = edit("Media info") {
+        val k = "media:$mediaId"
+        if (durationUs > 0) put(k, "dur", durationUs)
+        put(k, "w", width); put(k, "h", height)
+    }
+
     fun addClip(trackId: String, startUs: Long, durationUs: Long, mediaId: String? = null, name: String = "Clip",
                 inUs: Long = 0, text: String? = null): String = edit("Add clip") {
         require(durationUs > 0) { "durationUs must be > 0" }

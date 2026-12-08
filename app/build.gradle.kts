@@ -11,8 +11,8 @@ android {
         applicationId = "com.editforge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.9.0"
+        versionCode = 10
+        versionName = "0.9.1"
     }
 
     signingConfigs {
@@ -41,6 +41,8 @@ android {
 
     buildFeatures { compose = true }
 
+    testOptions { unitTests.isIncludeAndroidResources = true }
+
     // The editor UI is shared with the Windows app.
     sourceSets["main"].kotlin.directories.add("../ui-shared/src")
 }
@@ -59,4 +61,13 @@ dependencies {
     implementation(libs.media3.effect)
     implementation(libs.media3.common)
     testImplementation(libs.junit)
+    // Runs the real import and preview code on the JVM (no emulator here): catches crashes before a phone does.
+    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("androidx.test:core:1.7.0")
+}
+
+// Robolectric downloads its Android runtime itself; where Maven Central is blocked, point it at a mirror
+// with -Peditforge.robolectricRepo=https://…/maven2/
+tasks.withType<Test>().configureEach {
+    (project.findProperty("editforge.robolectricRepo") as String?)?.let { systemProperty("robolectric.dependency.repo.url", it) }
 }

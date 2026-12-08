@@ -89,13 +89,35 @@ class Ffmpeg(val ffmpeg: File, val ffprobe: File) {
         private val windows = System.getProperty("os.name").orEmpty().startsWith("Windows", true)
         private fun exe(name: String) = if (windows) "$name.exe" else name
 
-        fun candidates(): List<File> = buildList {
+        /**
+         * Where FFmpeg may be: the override property, the installer's bundled copy, the copy EditForge
+         * downloaded itself ([ownDir]), the PATH, then where the usual Windows installers put it
+         * (winget, Chocolatey, Scoop, a manual C:\ffmpeg), since the PATH an app sees is often stale.
+         */
+        fun candidates(ownDir: File? = null): List<File> = buildList {
             System.getProperty("editforge.ffmpeg.dir")?.takeIf { it.isNotBlank() }?.let { add(File(it)) }
             System.getProperty("compose.application.resources.dir")?.takeIf { it.isNotBlank() }?.let { add(File(it)); add(File(it, "ffmpeg")) }
+            ownDir?.let { add(it) }
             System.getenv("PATH")?.split(File.pathSeparatorChar)?.filter { it.isNotBlank() }?.forEach { add(File(it)) }
+            if (windows) {
+                val local = System.getenv("LOCALAPPDATA")
+                val home = System.getProperty("user.home")
+                local?.let { l ->
+                    add(File(l, "Microsoft\\WinGet\\Links"))
+                    // winget's Gyan/BtbN packages unpack to Packages\<id>\ffmpeg-<version>\bin.
+                    File(l, "Microsoft\\WinGet\\Packages").listFiles { f -> f.name.contains("FFmpeg", true) }?.forEach { pkg ->
+                        pkg.listFiles()?.forEach { add(File(it, "bin")) }
+                    }
+                }
+                System.getenv("ProgramData")?.let { add(File(it, "chocolatey\\bin")) }
+                add(File(home, "scoop\\shims"))
+                add(File("C:\\ffmpeg\\bin"))
+                System.getenv("ProgramFiles")?.let { add(File(it, "ffmpeg\\bin")) }
+            }
         }
 
         fun locate(dirs: List<File> = candidates()): Ffmpeg? {
+            @Suppress("NAME_SHADOWING") val dirs = dirs.distinct()
             for (d in dirs) {
                 val f = File(d, exe("ffmpeg")); val p = File(d, exe("ffprobe"))
                 if (f.isFile && p.isFile) return Ffmpeg(f, p)

@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -70,6 +71,8 @@ class DesktopMediaEngine(
     private val _export = MutableStateFlow<ExportState?>(null)
     override val export: StateFlow<ExportState?> = _export.asStateFlow()
     override val drawsText = true
+    private val _problem = MutableStateFlow<String?>(null)
+    override val problem: StateFlow<String?> = _problem.asStateFlow()
 
     private val seeks = Channel<Pair<Project, Long>>(Channel.CONFLATED)
     private var playJob: Job? = null
@@ -136,7 +139,16 @@ class DesktopMediaEngine(
         val start = if (fromUs >= project.durationUs - 100_000) 0L else fromUs
         _position.value = start
         _playing.value = true
-        playJob = scope.launch { runPlayback(project, start) }
+        _problem.value = null
+        playJob = scope.launch {
+            // A failed playback (bad file, FFmpeg error) stops playing and says why; it must never take the app down.
+            try { runPlayback(project, start) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                _playing.value = false
+                if (currentCoroutineContext().isActive) _problem.value = "Playback stopped: ${e.message ?: e::class.simpleName}"
+            }
+        }
     }
 
     override fun pause() {
@@ -243,6 +255,7 @@ class DesktopMediaEngine(
 
     fun close() {
         pause()
+        scope.cancel()
         exportProcess?.destroyForcibly()
         work.deleteRecursively()
     }

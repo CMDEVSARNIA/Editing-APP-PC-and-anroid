@@ -5,6 +5,9 @@ import com.editforge.core.Workspace
 import com.editforge.core.media.MediaStore
 import com.editforge.desktop.media.DesktopMediaEngine
 import com.editforge.desktop.media.Ffmpeg
+import com.editforge.desktop.media.FfmpegInstaller
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import com.editforge.core.model.MediaKind
 import com.editforge.core.sync.LanBeacon
 import com.editforge.core.sync.Msg
@@ -46,10 +49,40 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
     val workspace = Workspace(deviceId, FileOpStore(File(dir, "projects")))
     val media = MediaStore(File(dir, "media"))
     val hub = SyncHub(workspace, deviceName, pairCode, media)
-    val ffmpeg: Ffmpeg? = Ffmpeg.locate()
-    /** Preview and export; null when FFmpeg isn't installed (the editor then shows no frames). */
-    val engine: DesktopMediaEngine? = ffmpeg?.let {
-        DesktopMediaEngine(it, media, File(System.getProperty("user.home"), "Videos${File.separator}EditForge"))
+    /** Where EditForge puts the FFmpeg it downloads itself ([installFfmpeg]). */
+    val ffmpegDir = File(dir, "ffmpeg")
+    @Volatile var ffmpeg: Ffmpeg? = Ffmpeg.locate(Ffmpeg.candidates(ffmpegDir)); private set
+    private val _engine = MutableStateFlow<DesktopMediaEngine?>(null)
+    /** Preview and export; null until FFmpeg is found (the editor then says so and offers to get it). */
+    val engines: StateFlow<DesktopMediaEngine?> = _engine
+    val engine: DesktopMediaEngine? get() = _engine.value
+
+    init { ffmpeg?.let(::useFfmpeg) }
+
+    private fun useFfmpeg(f: Ffmpeg) {
+        ffmpeg = f
+        _engine.value = DesktopMediaEngine(f, media, File(System.getProperty("user.home"), "Videos${File.separator}EditForge"))
+        reprobe()
+    }
+
+    /** Downloads FFmpeg into [ffmpegDir] and switches preview and export on, no restart needed. Blocking. */
+    fun installFfmpeg(progress: (Float) -> Unit) {
+        val f = FfmpegInstaller.install(ffmpegDir, progress)
+        if (engine == null) useFfmpeg(f)
+    }
+
+    /** Files imported while FFmpeg was missing got no size and a guessed length: read them now. */
+    fun reprobe() {
+        val ff = ffmpeg ?: return
+        for (summary in workspace.projects()) {
+            val e = workspace.editor(summary.id)
+            for (m in e.snapshot().media) {
+                if (m.kind == MediaKind.AUDIO || (m.width > 0 && m.height > 0)) continue
+                val file = m.sha256?.let { media.file(it) } ?: continue
+                val p = runCatching { ff.probe(file) }.getOrNull() ?: continue
+                if (p.width > 0 && p.height > 0) e.setMediaInfo(m.id, if (m.kind == MediaKind.IMAGE) 0 else p.durationUs, p.width, p.height)
+            }
+        }
     }
     val port: Int = if (listen) runCatching { hub.listen(Msg.DEFAULT_PORT) }.getOrElse { hub.listen(0) } else 0
     private val beacon = LanBeacon(deviceId, deviceName, port).also { if (listen) it.start() }

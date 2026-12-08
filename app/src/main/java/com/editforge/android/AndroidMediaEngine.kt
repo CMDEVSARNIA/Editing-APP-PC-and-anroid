@@ -89,6 +89,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     private val _playing = MutableStateFlow(false)
     private val _position = MutableStateFlow(0L)
     private val _export = MutableStateFlow<ExportState?>(null)
+    private val _problem = MutableStateFlow<String?>(null)
+    override val problem: StateFlow<String?> = _problem
     override val playing: StateFlow<Boolean> = _playing
     override val position: StateFlow<Long> = _position
     override val export: StateFlow<ExportState?> = _export
@@ -202,6 +204,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
             MediaItem.ClippingConfiguration.Builder().setStartPositionUs(srcStart).setEndPositionUs(srcEnd).build(),
         ).build()
         return EditedMediaItem.Builder(item)
+            // CompositionPlayer needs the whole source's length (before clipping); without it, it throws.
+            .setDurationUs(maxOf(m.durationUs, srcEnd, 1))
             .setRemoveAudio(!audio).setRemoveVideo(audio)
             .setSpeed(speedOf(clip.speed))
             .setEffects(if (audio) Effects(volumeOf(clip.volume), emptyList()) else Effects(emptyList(), fx))
@@ -422,6 +426,12 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     private fun player(): CompositionPlayer = player ?: CompositionPlayer.Builder(context).build().also { p ->
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) pause() }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                android.util.Log.e("EditForge", "Preview failed", error)
+                _problem.value = "Preview stopped: ${error.message ?: error.errorCodeName}"
+                _playing.value = false; ticker?.cancel()
+                loadedKey = null // try again on the next change
+            }
         })
         player = p
     }
@@ -436,10 +446,20 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         val key = p.copy(name = "") to RenderPlan.usedMedia(p).map { fileOf(it) != null }
         if (key == loadedKey) return true
         val (w, h) = previewSize(p)
-        val c = composition(p, w, h) ?: run { loadedKey = null; return false }
-        player().apply { setComposition(c, atUs / 1000); prepare() }
-        loadedKey = key
-        return true
+        // Media3 checks a composition when it's set and throws on anything it dislikes; that must
+        // become a message in the viewer, never a crash of the whole app.
+        return try {
+            val c = composition(p, w, h) ?: run { loadedKey = null; _problem.value = null; return false }
+            player().apply { setComposition(c, atUs / 1000); prepare() }
+            loadedKey = key
+            _problem.value = null
+            true
+        } catch (e: Exception) {
+            android.util.Log.e("EditForge", "Couldn't build the preview", e)
+            loadedKey = null
+            _problem.value = "Preview can't show this yet: ${e.message ?: e.javaClass.simpleName}"
+            false
+        }
     }
 
     override fun seek(project: Project, timeUs: Long) {
@@ -486,7 +506,10 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
             _export.value = ExportState(0f, "Waiting for ${missing.size} file(s) from your other device", error = "Some media isn't on this phone yet.", running = false)
             return
         }
-        val c = composition(project, project.canvas.width / 2 * 2, project.canvas.height / 2 * 2) ?: run {
+        val c = runCatching { composition(project, project.canvas.width / 2 * 2, project.canvas.height / 2 * 2) }.getOrElse {
+            _export.value = ExportState(0f, "Export failed", error = it.message ?: it.javaClass.simpleName, running = false)
+            return
+        } ?: run {
             _export.value = ExportState(0f, "Nothing to export", error = "Add a clip first.", running = false)
             return
         }
@@ -516,7 +539,13 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
             })
             .build()
         transformer = t
-        t.start(c, tmp.absolutePath)
+        try {
+            t.start(c, tmp.absolutePath)
+        } catch (e: Exception) {
+            transformer = null
+            _export.value = ExportState(0f, "Export failed", error = e.message ?: e.javaClass.simpleName, running = false)
+            return
+        }
         val holder = ProgressHolder()
         exportJob = scope.launch {
             while (isActive) {

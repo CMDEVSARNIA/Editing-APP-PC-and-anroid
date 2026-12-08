@@ -1,10 +1,7 @@
 package com.editforge.android
 
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
-import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -13,6 +10,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -111,6 +111,8 @@ class MainActivity : ComponentActivity() {
             val done = pickedImage ?: return@rememberLauncherForActivityResult
             if (uri != null) lifecycleScope.launch { importMedia(app, id, uri)?.let { done(it.mediaId) } }
         }
+        var crash by remember { mutableStateOf(app.takeLastCrash()) }
+        crash?.let { report -> CrashReport(report) { crash = null } }
         val id = open
         if (id == null) {
             HomeScreen(app.workspace, app.hub, logo, onOpen = { open = it }) { ConnectCard(app) }
@@ -142,47 +144,34 @@ class MainActivity : ComponentActivity() {
         return durationUs
     }
 
-    private data class Imported(val mediaId: String, val kind: MediaKind, val durationUs: Long, val name: String)
-
-    /** Copies a picked file into EditForge's media and adds it to the project's media (not the timeline). */
-    private suspend fun importMedia(app: EditForgeApp, projectId: String, uri: Uri): Imported? {
-        val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        } ?: "Clip"
-        val mime = contentResolver.getType(uri).orEmpty()
-        val isImage = mime.startsWith("image/")
-        val ext = name.substringAfterLast('.', "").lowercase().takeIf { it.length in 1..5 }
-            ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: when {
-                isImage -> "jpg"; mime.startsWith("audio/") -> "m4a"; else -> "mp4"
+    /** After a crash: what happened, and a way to send it (that's what lets it be fixed). */
+    @Composable
+    private fun CrashReport(report: String, onClose: () -> Unit) = androidx.compose.material3.AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("EditForge closed unexpectedly last time") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Sharing this report shows exactly where it went wrong.", color = Mist, fontSize = 13.sp)
+                Text(report.lines().take(18).joinToString("\n"), fontSize = 10.sp, color = Mist,
+                    modifier = Modifier.fillMaxWidth().background(NightCard, RoundedCornerShape(8.dp)).padding(8.dp)
+                        .height(220.dp).verticalScroll(rememberScrollState()))
             }
-        val (sha, file) = withContext(Dispatchers.IO) {
-            val sha = contentResolver.openInputStream(uri)?.use { app.media.importStream(it, ext) } ?: return@withContext null
-            sha to app.media.file(sha)
-        } ?: return null
-        var w = 0; var h = 0
-        val durationUs = if (isImage) 3_000_000L else withContext(Dispatchers.IO) {
-            runCatching {
-                val r = MediaMetadataRetriever()
-                try {
-                    r.setDataSource(file?.absolutePath)
-                    w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                    h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                    val rotation = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                    if (rotation == 90 || rotation == 270) { val t = w; w = h; h = t }
-                    (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5_000L) * 1000
-                } finally {
-                    r.release() // not AutoCloseable before Android 10
-                }
-            }.getOrDefault(5_000_000L)
-        }
-        val kind = when {
-            isImage -> MediaKind.IMAGE
-            mime.startsWith("audio/") -> MediaKind.AUDIO
-            else -> MediaKind.VIDEO
-        }
-        val media = app.workspace.editor(projectId).addMedia(name, kind, durationUs, w, h, sha256 = sha, sizeBytes = file?.length() ?: 0L, ext = ext)
-        return Imported(media, kind, durationUs, name)
-    }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(android.content.Intent.EXTRA_SUBJECT, "EditForge crash report").putExtra(android.content.Intent.EXTRA_TEXT, report)
+                runCatching { startActivity(android.content.Intent.createChooser(send, "Share crash report")) }
+                onClose()
+            }) { Text("Share report", color = EmberTop) }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close", color = Mist) } },
+        containerColor = NightCard,
+    )
+
+    private val importer by lazy { MediaImporter(contentResolver, (application as EditForgeApp).media) }
+
+    private suspend fun importMedia(app: EditForgeApp, projectId: String, uri: Uri) = importer.import(app.workspace.editor(projectId), uri)
 }
 
 /** Finds EditForge on PCs on the same Wi-Fi; one tap + the PC's pairing code connects. */

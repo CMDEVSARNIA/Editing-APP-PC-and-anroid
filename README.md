@@ -124,6 +124,15 @@ UI at phone size, the same composables the APK runs).
   **Follow motion** keeps the layer's own shape and moves, scales and turns it with the surface, which
   is what you want for labels and callouts. Windows renders this with FFmpeg `perspective`; Android with
   a Media3 matrix per frame. Text is a real layer on both, so it can be pinned too.
+- **FFmpeg on Windows:** the installer from CI bundles it. If EditForge can't find it (a hand-built
+  copy, or a stale PATH), the viewer says so and **Get FFmpeg** downloads the LGPL Windows build
+  (BtbN's, about 100 MB) into `%LOCALAPPDATA%\EditForge\ffmpeg`; preview, Play and Export then switch
+  on without a restart. It also looks in the usual places installers use: winget, Chocolatey, Scoop,
+  `C:\ffmpeg\bin` and `Program Files\ffmpeg\bin`.
+- **Space bar** plays and pauses (except while typing in a text field).
+- **When something fails:** a preview or playback error shows as a red line under the viewer instead
+  of closing the app. If the Android app does crash, the next start shows the report with a
+  **Share report** button, so it can be sent back for fixing.
 - **Export:** MP4 (H.264 + AAC) at the project's size and frame rate, with a progress bar and cancel.
   Windows picks a hardware encoder when it can (NVENC, Quick Sync, AMF, Media Foundation) and saves to
   `Videos\EditForge`. Android exports with Media3 `Transformer` to `Movies/EditForge`. Preview and
@@ -132,9 +141,11 @@ UI at phone size, the same composables the APK runs).
 
 ### Not yet (be aware)
 
-- **Android preview/export have only been compiled and linted, not run.** This build machine has no
-  Android emulator. `CompositionPlayer` is still marked experimental in Media3 1.11, so expect fixes
-  after the first run on a phone.
+- **Android has not been run on a real phone or emulator by the developer tooling.** This build
+  machine has no emulator. Importing and previewing video, pictures and silent clips (with overlays,
+  looks and text) is run under Robolectric in `ImportPreviewTest`, which caught the import crash of
+  0.9.0 (Media3's `CompositionPlayer` needs each source's full duration). Robolectric fakes the
+  decoders, so real playback, export and speed on a phone are still unproven.
 - **This is planar tracking, not a 3D camera solve.** After Effects' 3D Camera Tracker reconstructs
   the camera and lets you place things anywhere in a 3D scene; EditForge tracks flat surfaces. For
   text and green-screen clips stuck to walls, screens and signs that covers most real uses. Things
@@ -196,6 +207,13 @@ Needs JDK 21 (and the Android SDK, platform 37, for the APK).
 
 ```bash
 ./gradlew :app:assembleDebug
+```
+
+Android unit tests (Robolectric downloads an Android runtime once; behind a proxy that blocks Maven
+Central, point it at a mirror with `-Peditforge.robolectricRepo=<maven url>`):
+
+```bash
+./gradlew :app:testDebugUnitTest
 ```
 
 Windows installer: `./gradlew -Peditforge.desktopOnly=true :desktop:packageExe`.

@@ -44,6 +44,9 @@ interface MediaEngine {
     @Composable
     fun Frame(project: Project, timeUs: Long, modifier: Modifier)
 
+    /** Why the preview can't show the project right now (shown in the viewer), or null. */
+    val problem: StateFlow<String?> get() = NoProblem
+
     /** True if this engine draws text clips itself (Windows: burned in by FFmpeg). */
     val drawsText: Boolean
 
@@ -53,6 +56,8 @@ interface MediaEngine {
     /** The colour (0xRRGGBB) at (nx, ny) (0–1) of [media] at source time [sourceUs], for the chroma key picker. Blocking. */
     fun sampleColor(media: Media, sourceUs: Long, nx: Float, ny: Float): Int?
 }
+
+private val NoProblem: StateFlow<String?> = kotlinx.coroutines.flow.MutableStateFlow(null)
 
 /** Average colour of the 5×5 pixels around (nx, ny) in a packed RGB image; 0xRRGGBB. */
 fun averageRgb(rgb: ByteArray, w: Int, h: Int, nx: Float, ny: Float): Int {
