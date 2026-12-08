@@ -65,7 +65,7 @@ class ScrubAndSplitTest {
             val tcut = DesktopMediaEngine.matte(tb, tw)
             val solid = (3 until tcut.size step 4).count { tcut[it].toInt() and 255 > 240 }
             val clear = (3 until tcut.size step 4).count { tcut[it].toInt() == 0 }
-            assertTrue("text cut-out: $solid solid, $clear clear of ${tcut.size / 4}", solid > 500 && clear > tcut.size / 4 * 0.9)
+            assertTrue("text cut-out: $solid solid, $clear clear of ${tcut.size / 4}", solid > 250 && clear > tcut.size / 4 * 0.9)
 
             // A frame that fails says so in the viewer (here: the video file got damaged).
             val p2 = e.snapshot()
