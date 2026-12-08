@@ -105,9 +105,11 @@ jobs:
         if: failure()
         with: { name: windows-test-report, path: desktop/build/reports/tests }
       - name: Build the installers
-        run: ./gradlew --no-daemon -Peditforge.desktopOnly=true :desktop:packageExe :desktop:packageMsi
+        run: ./gradlew --no-daemon -Peditforge.desktopOnly=true :desktop:createDistributable :desktop:packageExe :desktop:packageMsi
       - name: Check FFmpeg is inside the app
         run: |
+          # The app folder the installers are built from (createDistributable); prepared resources as a fallback view.
+          find desktop/build/compose -iname ffmpeg.exe
           find desktop/build/compose/binaries/main/app -iname ffmpeg.exe | grep . \
             || { echo "::error::ffmpeg.exe is missing from the packaged app"; exit 1; }
           find desktop/build/compose/binaries/main/app -iname ffprobe.exe | grep .
