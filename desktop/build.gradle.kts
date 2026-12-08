@@ -28,7 +28,7 @@ compose.desktop {
             modules("java.instrument", "jdk.unsupported", "java.naming")
             targetFormats(TargetFormat.Exe, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "EditForge"
-            packageVersion = "0.9.1"
+            packageVersion = "0.9.2"
             description = "Edit on your PC and phone at the same time."
             vendor = "EditForge"
             windows {
@@ -50,5 +50,6 @@ tasks.test {
     // Fail on FFmpeg filters the bundled LGPL build lacks, even when the FFmpeg here is a GPL build.
     systemProperty("editforge.lgplOnly", "true")
     // ./gradlew :desktop:test -Peditforge.shots=/some/dir saves UI screenshots.
+    providers.gradleProperty("editforge.bench").orNull?.let { systemProperty("editforge.bench", it) }
     providers.gradleProperty("editforge.shots").orNull?.let { systemProperty("editforge.shots", it) }
 }

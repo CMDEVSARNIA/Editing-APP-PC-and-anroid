@@ -77,6 +77,41 @@ class EffectsState(private val scope: CoroutineScope) {
     var message by mutableStateOf<String?>(null)
     @Volatile private var cancelled = false
 
+    /** A layer being moved, drawn live (see [LiveMove]). */
+    var live by mutableStateOf<LiveMove?>(null)
+    /** The selected layer cut out of the frame, for drawing it live while it moves. */
+    var split by mutableStateOf<LayerSplit?>(null)
+    /** Centre guides to draw while a move snaps to them (vertical, horizontal). */
+    var guides by mutableStateOf(false to false)
+    private var splitJob: kotlinx.coroutines.Job? = null
+    private var splitKey: Triple<Project, String, Long>? = null
+
+    fun hasSplitFor(p: Project, clipId: String, atUs: Long) = split?.let { splitMatches(it, p, clipId, atUs) } == true
+
+    /** Starts cutting [clipId] out of the frame at [atUs], unless that's done or under way. */
+    fun requestSplit(engine: MediaEngine, p: Project, clipId: String, atUs: Long) {
+        val key = Triple(p, clipId, atUs)
+        if (splitKey?.let { it.first === p && it.second == clipId && it.third == atUs } == true || hasSplitFor(p, clipId, atUs)) return
+        splitKey = key
+        splitJob?.cancel()
+        splitJob = scope.launch {
+            runCatching { engine.layerSplit(p, clipId, atUs) }.getOrNull()?.let { split = it }
+            if (splitKey === key) splitKey = null
+        }
+    }
+
+    /** Shows [t]/[opacity] on [clipId] live (a slider being dragged). */
+    fun preview(engine: MediaEngine?, p: Project, clipId: String, atUs: Long, t: Transform, opacity: Double) {
+        live = LiveMove(clipId, atUs, t, opacity)
+        if (engine != null && !hasSplitFor(p, clipId, atUs)) requestSplit(engine, p, clipId, atUs)
+    }
+
+    /** Saves a move at [atUs] (a keyframe there if the layer is animated); the live picture stays until the render catches up. */
+    fun commit(editor: Editor, before: Project, clipId: String, atUs: Long, t: Transform, opacity: Double) {
+        live = LiveMove(clipId, atUs, t, opacity, before = before, releasedAtMs = System.currentTimeMillis())
+        editor.setPlacementAt(clipId, atUs, t, opacity)
+    }
+
     fun reset() { mode = PreviewMode.Normal; box = null; quad = null }
 
     /** Tracks the drawn surface through [clip] and saves it as a tracker other layers can attach to. */
@@ -248,7 +283,7 @@ internal val chipColors @Composable get() = FilterChipDefaults.filterChipColors(
 /** Inspector sections: chroma key and camera tracking for a visual clip. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-fun EffectsInspector(state: EffectsState, project: Project, clip: Clip, playhead: Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
+fun EffectsInspector(state: EffectsState, project: Project, clip: Clip, playhead: () -> Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
     state.message?.let { Text(it, color = EmberTop, fontSize = 12.sp) }
     val media = clip.mediaId?.let { id -> project.media.firstOrNull { it.id == id } }
     if (media?.kind == MediaKind.AUDIO) return
@@ -256,12 +291,12 @@ fun EffectsInspector(state: EffectsState, project: Project, clip: Clip, playhead
         MediaEffects(state, project, clip, media, playhead, engine, editor, onSeek)
         SurfaceSection(state, project, clip, media, playhead, engine, editor, onSeek)
     }
-    if (clip.camera == null && (media != null || !clip.text.isNullOrBlank())) PlacementSection(project, clip, editor, playhead, onSeek)
+    if (clip.camera == null && (media != null || !clip.text.isNullOrBlank())) PlacementSection(state, project, clip, editor, engine, playhead, onSeek)
 }
 
 /** Track a surface in this clip's footage, and list the surfaces already tracked. */
 @Composable
-private fun SurfaceSection(state: EffectsState, project: Project, clip: Clip, media: Media, playhead: Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
+private fun SurfaceSection(state: EffectsState, project: Project, clip: Clip, media: Media, playhead: () -> Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
     if (media.kind != MediaKind.VIDEO || clip.placed) return
     SectionLabel("Surface tracking")
     val mine = project.trackers.filter { it.clipId == clip.id }
@@ -279,7 +314,7 @@ private fun SurfaceSection(state: EffectsState, project: Project, clip: Clip, me
             Text("Box a flat surface, drag the corners onto it, then track. Text and overlays can then be pinned to it.",
                 color = Mist, fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                EmberButton("Track", onClick = { if (engine != null) state.startSurfaceTracking(project, clip, media, playhead, engine, editor) },
+                EmberButton("Track", onClick = { if (engine != null) state.startSurfaceTracking(project, clip, media, playhead(), engine, editor) },
                     enabled = state.quad != null && busy == null)
                 QuietButton("Cancel", { state.reset() })
             }
@@ -288,7 +323,7 @@ private fun SurfaceSection(state: EffectsState, project: Project, clip: Clip, me
             if (mine.isEmpty()) Text("Follow a wall, sign or screen through the shot so text and green-screen layers stick to it.",
                 color = Mist, fontSize = 12.sp)
             QuietButton("Track a surface", {
-                if (playhead !in clip) onSeek(clip.startUs)
+                if (playhead() !in clip) onSeek(clip.startUs)
                 state.reset(); state.mode = PreviewMode.SelectSurface
             }, enabled = engine != null && busy == null)
         }
@@ -306,7 +341,8 @@ private fun SurfaceSection(state: EffectsState, project: Project, clip: Clip, me
 /** Position / scale / rotation, and parenting to a tracked surface. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun PlacementSection(project: Project, clip: Clip, editor: Editor, playhead: Long, onSeek: (Long) -> Unit) {
+private fun PlacementSection(state: EffectsState, project: Project, clip: Clip, editor: Editor, engine: MediaEngine?, playheadNow: () -> Long, onSeek: (Long) -> Unit) {
+    val playhead = playheadNow()
     SectionLabel("Position")
     val inside = playhead in clip.startUs until clip.endUs
     val at = playhead.coerceIn(clip.startUs, clip.endUs - 1)
@@ -314,15 +350,21 @@ private fun PlacementSection(project: Project, clip: Clip, editor: Editor, playh
     val op = clip.opacityAt(at)
     val kf = clip.keyframes
     // With keyframes, every change is made at the playhead (adding a keyframe there), like CapCut.
-    val set = { nt: Transform, no: Double -> editor.setPlacementAt(clip.id, at, nt, no) }
+    val set = { nt: Transform, no: Double -> state.commit(editor, project, clip.id, at, nt, no) }
+    // While a slider moves, the layer moves with it in the viewer (saved when it's let go).
+    val live = { nt: Transform, no: Double -> if (inside) state.preview(engine, project, clip.id, at, nt, no) }
     if (kf != null) Text(if (inside) "Animated: changes go into the keyframe at the playhead." else "Move the playhead over the clip to change its keyframes.",
         color = Mist, fontSize = 12.sp)
     val pinned = clip.attach?.let { it.mode == AttachMode.PIN && project.tracker(it.trackerId) != null } == true
-    KeySlider(if (pinned) "Across the surface" else "Left / right", t.dx, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { set(t.copy(dx = it), op) }
-    KeySlider(if (pinned) "Up / down the surface" else "Up / down", t.dy, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { set(t.copy(dy = it), op) }
-    KeySlider("Scale", t.scale, 0.1..3.0, format = { "${(it * 100).toInt()}%" }) { set(t.copy(scale = it), op) }
-    KeySlider("Rotation", t.rotation, -180.0..180.0, format = { "${it.toInt()}°" }) { set(t.copy(rotation = it), op) }
-    KeySlider("Opacity", op, 0.0..1.0) { set(t, it) }
+    val movable = !pinned && clip.attach == null
+    fun onLive(f: (Double) -> Pair<Transform, Double>): ((Double) -> Unit)? = if (movable) { v -> f(v).let { (a, b) -> live(a, b) } } else null
+    KeySlider(if (pinned) "Across the surface" else "Left / right", t.dx, -1.0..1.0, format = { "%+.0f%%".format(it * 100) },
+        onLive = onLive { t.copy(dx = it) to op }) { set(t.copy(dx = it), op) }
+    KeySlider(if (pinned) "Up / down the surface" else "Up / down", t.dy, -1.0..1.0, format = { "%+.0f%%".format(it * 100) },
+        onLive = onLive { t.copy(dy = it) to op }) { set(t.copy(dy = it), op) }
+    KeySlider("Scale", t.scale, 0.1..3.0, format = { "${(it * 100).toInt()}%" }, onLive = onLive { t.copy(scale = it) to op }) { set(t.copy(scale = it), op) }
+    KeySlider("Rotation", t.rotation, -180.0..180.0, format = { "${it.toInt()}°" }, onLive = onLive { t.copy(rotation = it) to op }) { set(t.copy(rotation = it), op) }
+    KeySlider("Opacity", op, 0.0..1.0, onLive = onLive { t to it }) { set(t, it) }
     if (t != Transform.NONE || op < 1.0) QuietButton("Reset position", { set(Transform.NONE, 1.0) })
 
     // ---- Keyframes
@@ -363,7 +405,7 @@ private fun PlacementSection(project: Project, clip: Clip, editor: Editor, playh
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, media: Media, playhead: Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
+private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, media: Media, playhead: () -> Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
 
     // ---- Chroma key
     SectionLabel("Chroma key")
@@ -376,7 +418,7 @@ private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, medi
             label = { Text("Blue") }, colors = chipColors)
         if (engine != null) FilterChip(state.mode == PreviewMode.PickColor, {
             state.mode = if (state.mode == PreviewMode.PickColor) PreviewMode.Normal else PreviewMode.PickColor
-            if (playhead !in clip) onSeek(clip.startUs)
+            if (playhead() !in clip) onSeek(clip.startUs)
         }, label = { Text("Pick colour") }, colors = chipColors)
     }
     if (key != null) {
@@ -406,7 +448,7 @@ private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, medi
         cam == null && state.mode == PreviewMode.SelectSubject -> {
             Text("Drag a box around the person or thing to follow, then track.", color = Mist, fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                EmberButton("Track", onClick = { if (engine != null) state.startTracking(project, clip, media, playhead, engine, editor) },
+                EmberButton("Track", onClick = { if (engine != null) state.startTracking(project, clip, media, playhead(), engine, editor) },
                     enabled = state.box != null && busy == null)
                 QuietButton("Cancel", { state.reset() })
             }
@@ -415,7 +457,7 @@ private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, medi
             Text("The frame follows a subject and keeps it centred. Also turns landscape footage into vertical video.",
                 color = Mist, fontSize = 12.sp)
             QuietButton("Select subject", {
-                if (playhead !in clip) onSeek(clip.startUs)
+                if (playhead() !in clip) onSeek(clip.startUs)
                 state.box = null; state.mode = PreviewMode.SelectSubject
             }, enabled = engine != null && busy == null)
             if (busy != null) Text("Another clip is being tracked.", color = Mist, fontSize = 12.sp)
@@ -432,11 +474,11 @@ private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, medi
 
 @Composable
 internal fun KeySlider(label: String, value: Double, range: ClosedFloatingPointRange<Double>,
-                      format: (Double) -> String = { "${(it * 100).toInt()}%" }, onDone: (Double) -> Unit) {
+                      format: (Double) -> String = { "${(it * 100).toInt()}%" }, onLive: ((Double) -> Unit)? = null, onDone: (Double) -> Unit) {
     var v by remember(value) { mutableFloatStateOf(value.toFloat()) }
     Column {
         Text("$label  ${format(v.toDouble())}", fontSize = 13.sp)
-        Slider(v, { v = it }, valueRange = range.start.toFloat()..range.endInclusive.toFloat(), onValueChangeFinished = { onDone(v.toDouble()) },
+        Slider(v, { v = it; onLive?.invoke(it.toDouble()) }, valueRange = range.start.toFloat()..range.endInclusive.toFloat(), onValueChangeFinished = { onDone(v.toDouble()) },
             colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember))
     }
 }

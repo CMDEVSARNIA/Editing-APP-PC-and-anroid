@@ -21,7 +21,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import com.editforge.ui.LayerSplit
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -73,35 +77,68 @@ class DesktopMediaEngine(
     override val drawsText = true
     private val _problem = MutableStateFlow<String?>(null)
     override val problem: StateFlow<String?> = _problem.asStateFlow()
+    private val _frameProject = MutableStateFlow<Project?>(null)
+    override val frameProject: StateFlow<Project?> = _frameProject.asStateFlow()
 
-    private val seeks = Channel<Pair<Project, Long>>(Channel.CONFLATED)
+    private class Seek(val project: Project, val timeUs: Long, val rough: Boolean)
+    private val seeks = Channel<Seek>(Channel.CONFLATED)
     private var playJob: Job? = null
     private var exportProcess: Process? = null
 
     init {
-        scope.launch { for ((p, t) in seeks) runCatching { frame.value = renderFrame(p, t) } }
+        scope.launch {
+            for (s in seeks) {
+                val p = s.project
+                // A frame that can't be rendered says why, instead of leaving the old picture up as if it were current.
+                runCatching { renderFrame(p, s.timeUs, s.rough) }
+                    .onSuccess { frame.value = it; _frameProject.value = p; if (_problem.value?.startsWith(PREVIEW) == true) _problem.value = null }
+                    .onFailure { _frameProject.value = p; _problem.value = PREVIEW + (it.message ?: it::class.simpleName) }
+            }
+        }
     }
 
     private fun fileOf(m: Media): File? = m.sha256?.let { media.file(it) }
 
-    private fun graph(p: Project, from: Long, to: Long, w: Int, h: Int, dir: File = work, feeds: LayerFeeds? = null) =
+    /** Decoder threads per input for still previews (0 = FFmpeg's choice; fewer measured no faster). */
+    internal var stillThreads = 0
+
+    private fun graph(p: Project, from: Long, to: Long, w: Int, h: Int, dir: File = work, feeds: LayerFeeds? = null, base: String = "black",
+                      threads: Int = 0, keyframesOnly: Boolean = false) =
         RenderGraph(p, ff::filterScript, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font,
-            feed = { f -> (feeds ?: error("no layer feeds for this render")).open(f) })
+            feed = { f -> (feeds ?: error("no layer feeds for this render")).open(f) }, base = base, threads = threads, keyframesOnly = keyframesOnly)
 
     private fun previewSize(p: Project) = RenderGraph.fit(p.canvas.width, p.canvas.height, 960, 540)
 
     /** One composited frame at [t], at preview size, as BGRA. Exposed for tests. */
-    fun renderFrameBgra(p: Project, t: Long): Pair<Pair<Int, Int>, ByteArray> {
+    fun renderFrameBgra(p: Project, t: Long, base: String = "black", rough: Boolean = false): Pair<Pair<Int, Int>, ByteArray> {
         val (w, h) = previewSize(p)
         LayerFeeds(ff, work).use { feeds ->
-            val g = graph(p, t, t + 1_000_000L / p.canvas.fps, w, h, feeds = feeds)
+            val g = graph(p, t, t + 1_000_000L / p.canvas.fps, w, h, feeds = feeds, base = base, threads = stillThreads, keyframesOnly = rough)
             val bytes = try {
                 ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error") + g.build(audio = false) +
+                    (if (stillThreads > 0) listOf("-filter_complex_threads", "$stillThreads") else emptyList()) +
                     listOf("-map", "[vout]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 60, work)
             } catch (e: FfmpegException) { feeds.check(); throw e } // a failed layer is the likelier cause
             feeds.check()
             return (w to h) to bytes
         }
+    }
+
+    override suspend fun layerSplit(project: Project, clipId: String, timeUs: Long): LayerSplit? = withContext(Dispatchers.IO) {
+        val (bg, black, white) = splitFrames(project, clipId, timeUs) ?: return@withContext null
+        val (w, h) = previewSize(project)
+        LayerSplit(project, clipId, timeUs, toBitmap(bg, w, h),
+            Image.makeRaster(ImageInfo(w, h, ColorType.BGRA_8888, ColorAlphaType.UNPREMUL), matte(black, white), w * 4).toComposeImageBitmap())
+    }
+
+    /** The frame without [clipId], and [clipId] alone over black and over white (BGRA), rendered side by side. */
+    internal suspend fun splitFrames(project: Project, clipId: String, timeUs: Long): Triple<ByteArray, ByteArray, ByteArray>? = coroutineScope {
+        val c = project.clip(clipId) ?: return@coroutineScope null
+        val (without, alone) = splitProjects(project, c)
+        val bg = async { renderFrameBgra(without, timeUs).second }
+        val black = async { renderFrameBgra(alone, timeUs, "black").second }
+        val white = async { renderFrameBgra(alone, timeUs, "white").second }
+        Triple(bg.await(), black.await(), white.await())
     }
 
     override val frames = FrameSource { m, fromUs, toUs, fps, w, h, onFrame ->
@@ -130,14 +167,16 @@ class DesktopMediaEngine(
         averageRgb(rgb, s, s, nx, ny)
     }.getOrNull()
 
-    private fun renderFrame(p: Project, t: Long): ImageBitmap? {
-        val (size, bytes) = renderFrameBgra(p, t)
+    private fun renderFrame(p: Project, t: Long, rough: Boolean = false): ImageBitmap? {
+        val (size, bytes) = renderFrameBgra(p, t, rough = rough)
         return if (bytes.size >= size.first * size.second * 4) toBitmap(bytes, size.first, size.second) else null
     }
 
-    override fun seek(project: Project, timeUs: Long) {
+    override fun seek(project: Project, timeUs: Long) = seek(project, timeUs, rough = false)
+
+    override fun seek(project: Project, timeUs: Long, rough: Boolean) {
         if (_playing.value) return
-        seeks.trySend(project to timeUs.coerceAtLeast(0))
+        seeks.trySend(Seek(project, timeUs.coerceAtLeast(0), rough))
     }
 
     override fun play(project: Project, fromUs: Long) {
@@ -267,6 +306,44 @@ class DesktopMediaEngine(
     override fun Frame(project: Project, timeUs: Long, modifier: Modifier) {
         val img by frame.collectAsState()
         img?.let { Image(it, contentDescription = null, modifier = modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+    }
+
+    companion object {
+        private const val PREVIEW = "Preview: "
+
+        /**
+         * The project without [c] (its canvas fill kept, if it has one: the clip is made invisible
+         * instead), and the project with only [c], over nothing.
+         */
+        internal fun splitProjects(p: Project, c: com.editforge.core.model.Clip): Pair<Project, Project> {
+            val keepsFill = p.backgroundOf(c).kind != com.editforge.core.model.BackgroundKind.NONE
+            val without = p.copy(tracks = p.tracks.map { t ->
+                t.copy(clips = t.clips.mapNotNull { if (it.id != c.id) it else if (keepsFill) it.copy(opacity = 0.0, keyframes = null, animations = null) else null })
+            })
+            val alone = p.copy(background = com.editforge.core.model.Background.NONE, tracks = p.tracks.map { t ->
+                t.copy(hidden = false, clips = t.clips.filter { it.id == c.id }.map { it.copy(background = com.editforge.core.model.Background.NONE) })
+            })
+            return without to alone
+        }
+
+        /**
+         * A layer's straight-alpha BGRA from renders over black and over white: over black a pixel is
+         * a·C, over white a·C + (1 − a)·255, so a = 1 − (white − black)/255 and C = black / a.
+         */
+        internal fun matte(black: ByteArray, white: ByteArray): ByteArray {
+            val out = ByteArray(black.size)
+            var i = 0
+            while (i + 3 < black.size) {
+                var diff = 0
+                for (k in 0..2) diff += (white[i + k].toInt() and 255) - (black[i + k].toInt() and 255)
+                var a = 255 - diff / 3
+                if (a < 6) a = 0 else if (a > 249) a = 255
+                if (a > 0) for (k in 0..2) out[i + k] = ((black[i + k].toInt() and 255) * 255 / a).coerceAtMost(255).toByte()
+                out[i + 3] = a.toByte()
+                i += 4
+            }
+            return out
+        }
     }
 
     fun close() {

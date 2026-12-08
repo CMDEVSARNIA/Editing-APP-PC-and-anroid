@@ -88,16 +88,23 @@ fun EditorScreen(
     val peers by hub.peers.collectAsState()
     val editor = remember(projectId) { workspace.editor(projectId) }
     val project = remember(revision, projectId) { editor.snapshot() }
-    var playhead by remember { mutableLongStateOf(initialClip?.let { editor.snapshot().clip(it)?.startUs?.plus(1_000_000) } ?: 0L) }
+    // The playhead is read only where it's shown (timeline, viewer, time), so scrubbing doesn't
+    // rebuild the whole screen on every mouse move.
+    val playheadState = remember { mutableLongStateOf(initialClip?.let { editor.snapshot().clip(it)?.startUs?.plus(1_000_000) } ?: 0L) }
+    val playheadNow: () -> Long = { playheadState.longValue }
     val playing by (engine?.playing ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
-    val playPos by (engine?.position ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L) }).collectAsState()
     val exportState by (engine?.export ?: remember { kotlinx.coroutines.flow.MutableStateFlow<ExportState?>(null) }).collectAsState()
     val transfers by hub.transfers.collectAsState()
-    LaunchedEffect(playPos, playing) { if (playing) playhead = playPos }
+    LaunchedEffect(engine, playing) { if (playing && engine != null) engine.position.collect { playheadState.longValue = it } }
     // Paused: show the real frame under the playhead, re-rendered after every edit.
-    LaunchedEffect(project, playhead, playing) { if (!playing) engine?.seek(project, playhead) }
-    val setPlayhead: (Long) -> Unit = { t -> if (playing) engine?.pause(); playhead = t }
-    val togglePlay: () -> Unit = { if (playing) engine?.pause() else engine?.play(project, playhead) }
+    // While the timeline is dragged the viewer shows quick rough frames; the exact one follows on release.
+    val scrubbing = remember { mutableStateOf(false) }
+    LaunchedEffect(project, playing) {
+        if (!playing && engine != null) androidx.compose.runtime.snapshotFlow { playheadState.longValue to scrubbing.value }
+            .collect { (t, rough) -> engine.seek(project, t, rough) }
+    }
+    val setPlayhead: (Long) -> Unit = { t -> if (playing) engine?.pause(); playheadState.longValue = t }
+    val togglePlay: () -> Unit = { if (playing) engine?.pause() else engine?.play(project, playheadState.longValue) }
     // Space bar (the desktop window forwards it): always the current project, playhead and state.
     SideEffect { EditorKeys.togglePlay = if (engine != null) togglePlay else null }
     DisposableEffect(Unit) { onDispose { EditorKeys.togglePlay = null; EditorKeys.typing = false } }
@@ -110,7 +117,11 @@ fun EditorScreen(
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val effects = remember { EffectsState(scope) }
     LaunchedEffect(selected) { effects.reset(); effects.message = null }
+    LaunchedEffect(project) { effects.split?.let { s -> if (project.clip(s.clipId) == null) effects.split = null } }
     val overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {
+        val playhead = playheadState.longValue
+        if (engine != null && effects.mode == PreviewMode.Normal && !playing)
+            LayerHandles(effects, project, clip, playhead, engine, editor, onSelect = { selected = it })
         EffectsOverlay(effects, project, clip, playhead, engine, editor)
     }
     val inspector = @Composable { mod: Modifier ->
@@ -123,7 +134,7 @@ fun EditorScreen(
                 InspectorTab.TEXT -> TextSection(c, editor, fontFor)
                 InspectorTab.EDIT, null -> {
                     BackgroundSection(project, c, editor, onPickImage)
-                    EffectsInspector(effects, project, c, playhead, engine, editor, onSeek = setPlayhead)
+                    EffectsInspector(effects, project, c, playheadNow, engine, editor, onSeek = setPlayhead)
                 }
                 InspectorTab.FILTERS -> FilterSection(c, editor)
                 InspectorTab.ADJUST -> AdjustSection(c, editor)
@@ -137,13 +148,14 @@ fun EditorScreen(
     val actions = EditActions(
         canUndo = editor.canUndo, canRedo = editor.canRedo,
         undo = { editor.undo() }, redo = { editor.redo() },
-        split = { clip?.let { c -> editor.splitClip(c.id, playhead)?.let { selected = it } } },
+        split = { clip?.let { c -> editor.splitClip(c.id, playheadNow())?.let { selected = it } } },
         delete = { clip?.let { editor.deleteClip(it.id) }; selected = null },
         duplicate = { clip?.let { c -> editor.duplicateClip(c.id)?.let { selected = it } } },
         addText = {
             // Onto the selected text track if it's free here, else any free text track, else a new one.
-            val track = editor.laneFor(TrackKind.TEXT, playhead, playhead + 3_000_000, clip?.trackId)
-            selected = editor.addClip(track, playhead, 3_000_000, name = "Text", text = "Your text")
+            val at = playheadNow()
+            val track = editor.laneFor(TrackKind.TEXT, at, at + 3_000_000, clip?.trackId)
+            selected = editor.addClip(track, at, 3_000_000, name = "Text", text = "Your text")
         },
         import = {
             val main = project.tracks.firstOrNull { it.kind == TrackKind.VIDEO }
@@ -153,10 +165,10 @@ fun EditorScreen(
             // Picture-in-picture / green screen: at the playhead on the selected layer, or the first free
             // layer, or a new one (the platform picks the lane once it knows each file's length).
             val aimed = clip?.trackId?.takeIf { it != project.mainTrack?.id && project.track(it)?.visual == true }
-            onImport(aimed ?: Editor.NEW_LAYER, playhead)
+            onImport(aimed ?: Editor.NEW_LAYER, playheadNow())
         },
         importAudio = {
-            onImportAudio(clip?.trackId?.takeIf { project.track(it)?.kind == TrackKind.AUDIO } ?: Editor.NEW_LAYER, playhead)
+            onImportAudio(clip?.trackId?.takeIf { project.track(it)?.kind == TrackKind.AUDIO } ?: Editor.NEW_LAYER, playheadNow())
         },
         setAspect = { w, h -> editor.setAspect(w, h) },
         hasClip = clip != null,
@@ -173,8 +185,8 @@ fun EditorScreen(
         delete = { t -> if (clip?.trackId == t.id) selected = null; editor.deleteTrack(t.id) },
     )
     val timeline = @Composable { mod: Modifier ->
-        Timeline(project, playhead, setPlayhead, selected, { selected = it },
-            { id, start, track -> editor.dropClip(id, start, track) }, zoom, mod, trackActions)
+        Timeline(project, playheadNow, setPlayhead, selected, { selected = it },
+            { id, start, track -> editor.dropClip(id, start, track) }, zoom, mod, trackActions, onScrub = { scrubbing.value = it })
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {
@@ -184,7 +196,7 @@ fun EditorScreen(
             TopBar(project, logo, live, peers.isNotEmpty(), wide, actions, onBack)
             if (wide) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
-                    Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay, noEngine)
+                    Preview(project, playheadNow, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay, noEngine)
                     inspector(Modifier.width(300.dp).fillMaxHeight())
                 }
                 Column(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -192,17 +204,16 @@ fun EditorScreen(
                         PlayButton(actions)
                         EditTools(actions)
                         Grow()
-                        Text(formatTime(playhead, withFrames = true, fps = project.canvas.fps) + " / " + formatTime(project.durationUs),
-                            color = Mist, fontSize = 12.sp)
+                        PlayheadTime(project, playheadNow, withFrames = true)
                         TextButton(onClick = { zoom = (zoom / 1.5f).coerceAtLeast(8f) }) { Text("−", color = Snow) }
                         TextButton(onClick = { zoom = (zoom * 1.5f).coerceAtMost(600f) }) { Text("+", color = Snow) }
                     }
                     Box(Modifier.padding(top = 6.dp).heightIn(max = timelineMax).verticalScroll(rememberScrollState())) { timeline(Modifier) }
                 }
             } else {
-                Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), overlay, noEngine)
+                Preview(project, playheadNow, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), overlay, noEngine)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(formatTime(playhead) + " / " + formatTime(project.durationUs), color = Mist, fontSize = 12.sp)
+                    PlayheadTime(project, playheadNow, withFrames = false)
                     Grow()
                     PlayButton(actions)
                     Grow()
@@ -219,6 +230,14 @@ fun EditorScreen(
         val ex = exportState
         if (ex != null && engine != null) ExportSheet(ex, engine, Modifier.align(Alignment.Center))
     }
+}
+
+/** "00:00:04:12 / 0:30": reads the playhead itself, so only this text redraws while scrubbing. */
+@Composable
+private fun PlayheadTime(project: Project, playhead: () -> Long, withFrames: Boolean) {
+    val t = playhead()
+    Text((if (withFrames) formatTime(t, withFrames = true, fps = project.canvas.fps) else formatTime(t)) + " / " + formatTime(project.durationUs),
+        color = Mist, fontSize = 12.sp)
 }
 
 @Composable
@@ -345,20 +364,23 @@ private fun RatioButton(project: Project, setAspect: (Int, Int) -> Unit) {
 /** The canvas: the platform engine's real frame, text overlays (unless the engine burns them in), and download notices. */
 @Composable
 private fun Preview(
-    project: Project, playheadUs: Long, engine: MediaEngine?, missing: List<com.editforge.core.model.Media>,
+    project: Project, playhead: () -> Long, engine: MediaEngine?, missing: List<com.editforge.core.model.Media>,
     transfers: Map<String, com.editforge.core.sync.Transfer>, modifier: Modifier,
     overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
     noEngine: (@Composable () -> Unit)? = null,
 ) {
-    val texts = project.tracks.filter { it.kind == TrackKind.TEXT && !it.hidden }.flatMap { it.clips }.filter { playheadUs in it }
-    val hasVisual = com.editforge.core.model.RenderPlan.topVisualAt(project, playheadUs) != null
+    // Derived, so scrubbing only recomposes this when what's under the playhead changes.
+    val texts by remember(project) { androidx.compose.runtime.derivedStateOf {
+        project.tracks.filter { it.kind == TrackKind.TEXT && !it.hidden }.flatMap { it.clips }.filter { playhead() in it }
+    } }
+    val hasVisual by remember(project) { androidx.compose.runtime.derivedStateOf { com.editforge.core.model.RenderPlan.topVisualAt(project, playhead()) != null } }
     Box(modifier, contentAlignment = Alignment.Center) {
         Box(
             Modifier.aspectRatio(project.canvas.width.toFloat() / project.canvas.height).clip(RoundedCornerShape(12.dp))
                 .background(Color.Black).border(1.dp, Line, RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            engine?.Frame(project, playheadUs, Modifier.fillMaxSize())
+            engine?.Frame(project, 0L, Modifier.fillMaxSize())
             if (engine == null && noEngine != null) noEngine()
             else if (!hasVisual && texts.isEmpty()) Text("Nothing at this point.\nAdd media to start.", color = Mist, textAlign = TextAlign.Center, fontSize = 13.sp)
             if (engine == null || !engine.drawsText) texts.forEach { t ->

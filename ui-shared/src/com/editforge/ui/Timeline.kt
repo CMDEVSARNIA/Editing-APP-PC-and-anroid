@@ -71,7 +71,8 @@ class TrackActions(
 @Composable
 fun Timeline(
     project: Project,
-    playheadUs: Long,
+    /** Read when drawing, so moving the playhead only redraws the timeline. */
+    playhead: () -> Long,
     onPlayhead: (Long) -> Unit,
     selectedClipId: String?,
     onSelect: (String?) -> Unit,
@@ -79,8 +80,11 @@ fun Timeline(
     pxPerSecond: Float,
     modifier: Modifier = Modifier,
     trackActions: TrackActions? = null,
+    /** True while the timeline is being dragged under the playhead (the viewer can show rough frames). */
+    onScrub: (Boolean) -> Unit = {},
 ) {
-    val measurer = rememberTextMeasurer()
+    // Room for every label on screen (ruler, clips, track names): a small cache re-lays them out every frame.
+    val measurer = rememberTextMeasurer(cacheSize = 256)
     var preview by remember { mutableStateOf<Triple<String, Long, String>?>(null) } // clipId, startUs, trackId
     val shown = preview?.let { (id, start, track) ->
         val c = project.clip(id)
@@ -90,7 +94,7 @@ fun Timeline(
         })
     } ?: project
     val p by rememberUpdatedState(project)
-    val ph by rememberUpdatedState(playheadUs)
+    val phNow by rememberUpdatedState(playhead)
     val sel by rememberUpdatedState(selectedClipId)
     val zoom by rememberUpdatedState(pxPerSecond)
     val heightDp = RULER_DP + (project.tracks.size.coerceAtLeast(1)) * (TRACK_DP + GAP_DP) + 8 +
@@ -104,6 +108,7 @@ fun Timeline(
             .fillMaxHeight()
             .pointerInput(Unit) {
                 detectTapGestures { pos ->
+                    val ph = phNow()
                     val hit = hitTest(p, ph, zoom, pos, size.width.toFloat(), density)
                     onSelect(hit?.id)
                     if (hit == null && pos.y < RULER_DP * density) onPlayhead(xToUs(pos.x, ph, zoom, size.width.toFloat()))
@@ -116,35 +121,38 @@ fun Timeline(
                 var targetTrack = ""
                 detectDragGestures(
                     onDragStart = { pos ->
-                        val hit = hitTest(p, ph, zoom, pos, size.width.toFloat(), density)
+                        val hit = hitTest(p, phNow(), zoom, pos, size.width.toFloat(), density)
                         dragging = hit?.takeIf { it.id == sel }
                         dragStartUs = dragging?.startUs ?: 0
                         targetTrack = dragging?.trackId ?: ""
                         accumulated = 0f
+                        if (dragging == null) onScrub(true)
                     },
                     onDragEnd = {
                         preview?.let { (id, start, track) -> onMoveClip(id, start, track) }
                         preview = null
                         dragging = null
+                        onScrub(false)
                     },
-                    onDragCancel = { preview = null; dragging = null },
+                    onDragCancel = { preview = null; dragging = null; onScrub(false) },
                 ) { change, drag ->
                     change.consume()
                     val c = dragging
                     if (c == null) {
-                        onPlayhead((ph - (drag.x / zoom * 1_000_000).roundToLong()).coerceIn(0, p.durationUs))
+                        onPlayhead((phNow() - (drag.x / zoom * 1_000_000).roundToLong()).coerceIn(0, p.durationUs))
                     } else {
                         accumulated += drag.x
                         trackAt(p, change.position.y, density)?.takeIf { compatible(it.kind, p.track(c.trackId)?.kind) }
                             ?.let { targetTrack = it.id }
                         val raw = dragStartUs + (accumulated / zoom * 1_000_000).roundToLong()
-                        preview = Triple(c.id, snap(p, c, raw, ph, zoom), targetTrack)
+                        preview = Triple(c.id, snap(p, c, raw, phNow(), zoom), targetTrack)
                     }
                 }
             },
     ) {
         val w = size.width
         val d = density
+        val ph = playhead()
         val centerX = w / 2f
         fun x(us: Long) = centerX + (us - ph) / 1_000_000f * zoom
 

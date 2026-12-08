@@ -48,6 +48,15 @@ class RenderGraph(
     private val fontFile: File,
     /** Starts a moved/pinned layer (warped outside FFmpeg, see [LayerFeed]); returns the URL to read it from. */
     private val feed: (LayerFeed) -> String = { error("this render has no layer feeds") },
+    /** The empty canvas's colour (white too when matting a layer out, see DesktopMediaEngine.layerSplit). */
+    private val base: String = "black",
+    /** Decoder threads per input (0: FFmpeg's choice, every core). Previews use few, so the editor stays smooth. */
+    private val threads: Int = 0,
+    /**
+     * Scrubbing: each video shows its nearest earlier keyframe, which decodes at once (an exact frame
+     * can need up to a second of video decoded). Not for export.
+     */
+    private val keyframesOnly: Boolean = false,
 ) {
     val durationUs: Long get() = (toUs - fromUs).coerceAtLeast(1)
 
@@ -70,8 +79,10 @@ class RenderGraph(
     private fun inputArgs(clip: Clip, media: Media, file: File): List<String> {
         val segStart = maxOf(clip.startUs, fromUs)
         val len = minOf(clip.endUs, toUs) - segStart
-        return if (media.kind == MediaKind.IMAGE) listOf("-loop", "1", "-framerate", fps.toString(), "-t", s(len), "-i", file.path)
-        else listOf("-ss", s(RenderPlan.sourceTimeUs(clip, segStart)), "-t", s((len * clip.speed).toLong()), "-i", file.path)
+        val th = if (threads > 0) listOf("-threads", "$threads") else emptyList()
+        return if (media.kind == MediaKind.IMAGE) th + listOf("-loop", "1", "-framerate", fps.toString(), "-t", s(len), "-i", file.path)
+        else th + (if (keyframesOnly) listOf("-skip_frame", "nokey", "-noaccurate_seek") else emptyList()) +
+            listOf("-ss", s(RenderPlan.sourceTimeUs(clip, segStart)), "-t", s((len * clip.speed).toLong()), "-i", file.path)
     }
 
     private fun addInput(clip: Clip, media: Media, file: File): Input {
@@ -86,7 +97,7 @@ class RenderGraph(
         fun inputFor(clip: Clip, media: Media, file: File) = byClip.getOrPut(clip.id) { addInput(clip, media, file) }
 
         if (video) {
-            filters += "color=c=black:s=${width}x$height:r=$fps:d=${s(durationUs)}[base]"
+            filters += "color=c=$base:s=${width}x$height:r=$fps:d=${s(durationUs)}[base]"
             var last = "base"
             RenderPlan.visualLayers(project).filter { overlaps(it.clip) }.forEachIndexed { i, layer ->
                 val media = layer.media ?: return@forEachIndexed

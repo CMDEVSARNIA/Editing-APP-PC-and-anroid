@@ -2,6 +2,10 @@ package com.editforge.desktop
 
 import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.captureToImage
@@ -470,6 +474,55 @@ class DesktopUiTest {
             com.editforge.ui.EditorKeys.typing = true
             assertTrue(!space())
             com.editforge.ui.EditorKeys.typing = false
+        }
+        dir.deleteRecursively()
+    }
+
+    @Test fun moveScaleAndTurnTextWithTheMouse() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui16").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Titles", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            app.import(id, e.snapshot().mainTrack!!.id, 0, video(dir, "Lake.mp4", "testsrc2", 4))
+            val text = e.addClip(e.snapshot().tracks.first { it.kind == TrackKind.TEXT }.id, 0, 4_000_000, text = "MOVE ME")
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id) } }
+            waitForIdle()
+            val viewer = onNodeWithTag("viewer-layers")
+            val box = viewer.fetchSemanticsNode().size
+            val w = box.width.toFloat(); val h = box.height.toFloat()
+            fun dx() = e.snapshot().clip(text)!!.transform
+            // Click the caption (centred, 72% down): it gets selected.
+            viewer.performMouseInput { click(Offset(w * 0.5f, h * 0.72f)) }
+            waitForIdle()
+            onNodeWithText("MOVE ME").assertExists() // the text field in the inspector
+            // Drag it right by 120 px: saved on release as a move of 120 / width of the canvas.
+            viewer.performMouseInput {
+                moveTo(Offset(w * 0.5f, h * 0.72f)); press()
+                repeat(12) { moveBy(Offset(10f, 0f)) }
+            }
+            waitForIdle()
+            assertEquals("not saved while dragging", 0.0, dx().dx, 1e-9)
+            shot("desktop-move-handles", screen())
+            viewer.performMouseInput { release() }
+            waitForIdle()
+            assertEquals(120.0 / w, dx().dx, 0.004)
+            // Drag the top-left corner outwards (the right ones are off the frame now): bigger.
+            val boxH = (com.editforge.core.model.LayerGeometry.textBoxSize("MOVE ME", 1920, 1080).second / 1080.0 * h).toFloat()
+            val corner = Offset(w * (0.05f + dx().dx.toFloat()), h * 0.72f - boxH / 2)
+            viewer.performMouseInput { moveTo(corner); press(); repeat(10) { moveBy(Offset(-6f, -3f)) }; release() }
+            waitForIdle()
+            assertTrue("scaled up: ${dx()}", dx().scale > 1.03)
+            // Drag the round handle above the box sideways: turned clockwise.
+            val t = dx()
+            val cx = w * (0.5f + t.dx.toFloat()); val top = h * 0.72f - boxH / 2 * t.scale.toFloat()
+            val handle = Offset(cx, top - 26 * density.density)
+            viewer.performMouseInput { moveTo(handle); press(); repeat(10) { moveBy(Offset(12f, 0f)) }; release() }
+            waitForIdle()
+            assertTrue("turned: ${dx().rotation}", dx().rotation > 10)
+            // Undo takes it back one step at a time.
+            e.undo(); waitForIdle()
+            assertEquals(0.0, dx().rotation, 1e-9)
         }
         dir.deleteRecursively()
     }

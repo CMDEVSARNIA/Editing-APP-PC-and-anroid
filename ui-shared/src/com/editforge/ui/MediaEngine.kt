@@ -28,6 +28,9 @@ interface MediaEngine {
 
     /** Show the frame at [timeUs] (paused). Cheap to call often: only the newest request is drawn. */
     fun seek(project: Project, timeUs: Long)
+
+    /** [rough]: while scrubbing, a quick approximate frame (e.g. the nearest keyframe) is fine; an exact one follows. */
+    fun seek(project: Project, timeUs: Long, rough: Boolean) = seek(project, timeUs)
     fun play(project: Project, fromUs: Long)
     fun pause()
 
@@ -47,6 +50,19 @@ interface MediaEngine {
     /** Why the preview can't show the project right now (shown in the viewer), or null. */
     val problem: StateFlow<String?> get() = NoProblem
 
+    /**
+     * The project the frame on screen was rendered from (the same object passed to [seek]), or null
+     * while nothing is shown. Lets a live drag picture stay up until the real frame has caught up.
+     */
+    val frameProject: StateFlow<Project?> get() = NoProject
+
+    /**
+     * For dragging a layer around the viewer without re-rendering: the frame at [timeUs] without
+     * [clipId], and that layer alone over transparency. Null if the engine can't (it then only shows an
+     * outline while dragging). Slow (a few renders): call it ahead of time.
+     */
+    suspend fun layerSplit(project: Project, clipId: String, timeUs: Long): LayerSplit? = null
+
     /** True if this engine draws text clips itself (Windows: burned in by FFmpeg). */
     val drawsText: Boolean
 
@@ -58,6 +74,19 @@ interface MediaEngine {
 }
 
 private val NoProblem: StateFlow<String?> = kotlinx.coroutines.flow.MutableStateFlow(null)
+private val NoProject: StateFlow<Project?> = kotlinx.coroutines.flow.MutableStateFlow(null)
+
+/**
+ * [layer] is clip [clipId] alone (straight alpha) and [background] the frame without it, both as
+ * [project] showed them at [timeUs]; same size.
+ */
+class LayerSplit(
+    val project: Project,
+    val clipId: String,
+    val timeUs: Long,
+    val background: androidx.compose.ui.graphics.ImageBitmap,
+    val layer: androidx.compose.ui.graphics.ImageBitmap,
+)
 
 /** Average colour of the 5×5 pixels around (nx, ny) in a packed RGB image; 0xRRGGBB. */
 fun averageRgb(rgb: ByteArray, w: Int, h: Int, nx: Float, ny: Float): Int {

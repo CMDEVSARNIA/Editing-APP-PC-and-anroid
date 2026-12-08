@@ -131,8 +131,17 @@ UI at phone size, the same composables the APK runs).
   (BtbN's, about 100 MB) into `%LOCALAPPDATA%\EditForge\ffmpeg`; preview, Play and Export then switch
   on without a restart. It also looks in the usual places installers use: winget, Chocolatey, Scoop,
   `C:\ffmpeg\bin` and `Program Files\ffmpeg\bin`.
+- **Move things in the viewer (Windows):** click a text or overlay in the viewer to select it, drag
+  it to move (it snaps to the middle of the frame, with guide lines), drag a corner to resize, drag
+  the round handle above it to turn it (snaps to upright and quarter turns). It moves live under the
+  mouse: EditForge cuts the layer out of the frame once (the frame without it, plus the layer alone)
+  and moves that picture, then saves on release, so a move is one undo step. The Edit tab's
+  position, scale, rotation and opacity sliders preview live the same way. Layers pinned to a
+  surface or on a camera-tracked clip still move with the sliders only.
+- **Scrubbing:** while the playhead is dragged, the viewer shows the nearest keyframe of the video
+  (fast, a little behind); the exact frame comes when you let go.
 - **Space bar** plays and pauses (except while typing in a text field).
-- **When something fails:** a preview or playback error shows as a red line under the viewer instead
+- **When something fails:** a preview, playback or frame error shows as a red line under the viewer instead
   of closing the app. If the Android app does crash, the next start shows the report with a
   **Share report** button, so it can be sent back for fixing.
 - **Export:** MP4 (H.264 + AAC) at the project's size and frame rate, with a progress bar and cancel.
@@ -142,6 +151,14 @@ UI at phone size, the same composables the APK runs).
   export waits and says so.
 
 ### Not yet (be aware)
+
+- **Android is paused.** New work goes to Windows first. The phone app still builds and its tests
+  still run (it shares the editor screens with Windows). The viewer handles show on the phone too,
+  but while dragging only the outline moves (no live cut-out there), and the layer jumps to its new
+  place when the frame updates. No new phone features until Windows is in good shape.
+- **The Windows viewer is still one FFmpeg run per frame** (about 45 ms to start plus decoding from
+  the last keyframe, so 130–270 ms per still). Dragging and sliders are live because they move a
+  cut-out, but scrubbing is still limited by this. A decoder that stays open is the next big speed-up.
 
 - **Android has not been run on a real phone or emulator by the developer tooling.** This build
   machine has no emulator. Importing and previewing video, pictures and silent clips (with overlays,
