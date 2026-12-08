@@ -70,6 +70,8 @@ fun EditorScreen(
     engine: MediaEngine? = null,
     /** Pick music or sound files (Android needs a different picker); defaults to [onImport]. */
     onImportAudio: (trackId: String, atUs: Long) -> Unit = onImport,
+    /** Pick one picture and add it to the project's media (not the timeline); gives its media id. Null: not offered. */
+    onPickImage: (((mediaId: String) -> Unit) -> Unit)? = null,
     /** Clip to select when the editor opens. */
     initialClip: String? = null,
 ) {
@@ -100,6 +102,7 @@ fun EditorScreen(
     }
     val inspector = @Composable { mod: Modifier ->
         Inspector(clip, project, editor, mod) { c ->
+            BackgroundSection(project, c, editor, onPickImage)
             EffectsInspector(effects, project, c, playhead, engine, editor, onSeek = setPlayhead)
         }
     }

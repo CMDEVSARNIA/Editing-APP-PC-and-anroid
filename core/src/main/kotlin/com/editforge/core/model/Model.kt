@@ -9,7 +9,19 @@ data class Project(
     val media: List<Media>,
     /** Surface trackers (planar tracks) that layers can be attached to. */
     val trackers: List<PlaneTracker> = emptyList(),
+    /** Canvas fill behind main-track clips that don't cover it; a clip can override it. */
+    val background: Background = Background.NONE,
 ) {
+    /**
+     * The fill behind [c]: only main-track clips get one (layers float over what's below), and
+     * not when camera tracking already fills the frame.
+     */
+    fun backgroundOf(c: Clip): Background {
+        if (c.trackId != mainTrack?.id || c.camera != null) return Background.NONE
+        val b = c.background ?: background
+        return if (b.kind == BackgroundKind.IMAGE && media.none { it.id == b.mediaId }) Background.NONE else b
+    }
+
     fun mediaOf(c: Clip): Media? = c.mediaId?.let { id -> media.firstOrNull { it.id == id } }
     fun tracker(id: String): PlaneTracker? = trackers.firstOrNull { it.id == id }
     val durationUs: Long get() = tracks.flatMap { it.clips }.maxOfOrNull { it.endUs } ?: 0L
@@ -119,6 +131,8 @@ data class Clip(
     val transform: Transform = Transform.NONE,
     /** Parent: a surface tracker this layer is pinned to or follows. */
     val attach: Attachment? = null,
+    /** Canvas fill for this clip; null uses the project's. */
+    val background: Background? = null,
 ) {
     /** Whether the layer is drawn through [LayerGeometry] (moved, attached) rather than simply fitted. */
     val placed: Boolean get() = camera == null && (transform != Transform.NONE || attach != null)

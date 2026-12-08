@@ -103,6 +103,12 @@ class MainActivity : ComponentActivity() {
                 uris.forEach { uri -> at += importUri(app, id, track, at, uri) }
             }
         }
+        var pickedImage by remember { mutableStateOf<((String) -> Unit)?>(null) }
+        val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            val id = open ?: return@rememberLauncherForActivityResult
+            val done = pickedImage ?: return@rememberLauncherForActivityResult
+            if (uri != null) lifecycleScope.launch { importMedia(app, id, uri)?.let { done(it.mediaId) } }
+        }
         val id = open
         if (id == null) {
             HomeScreen(app.workspace, app.hub, logo, onOpen = { open = it }) { ConnectCard(app) }
@@ -114,6 +120,9 @@ class MainActivity : ComponentActivity() {
             }, onImportAudio = { track, at ->
                 pending = track to at
                 audioPicker.launch(arrayOf("audio/*"))
+            }, onPickImage = { done ->
+                pickedImage = done
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             })
         }
     }
@@ -123,6 +132,17 @@ class MainActivity : ComponentActivity() {
      * gallery deleting it), then adds it to the timeline. Returns its length.
      */
     private suspend fun importUri(app: EditForgeApp, projectId: String, trackId: String, atUs: Long, uri: Uri): Long {
+        val (media, kind, durationUs, name) = importMedia(app, projectId, uri) ?: return 0L
+        val e = app.workspace.editor(projectId)
+        // Layers never overlap on one track: a free (or new) one is used, like CapCut.
+        e.addClip(e.laneForImport(trackId, kind, atUs, atUs + durationUs), atUs, durationUs, mediaId = media, name = name.substringBeforeLast('.'))
+        return durationUs
+    }
+
+    private data class Imported(val mediaId: String, val kind: MediaKind, val durationUs: Long, val name: String)
+
+    /** Copies a picked file into EditForge's media and adds it to the project's media (not the timeline). */
+    private suspend fun importMedia(app: EditForgeApp, projectId: String, uri: Uri): Imported? {
         val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: "Clip"
@@ -135,7 +155,7 @@ class MainActivity : ComponentActivity() {
         val (sha, file) = withContext(Dispatchers.IO) {
             val sha = contentResolver.openInputStream(uri)?.use { app.media.importStream(it, ext) } ?: return@withContext null
             sha to app.media.file(sha)
-        } ?: return 0L
+        } ?: return null
         var w = 0; var h = 0
         val durationUs = if (isImage) 3_000_000L else withContext(Dispatchers.IO) {
             runCatching {
@@ -157,11 +177,8 @@ class MainActivity : ComponentActivity() {
             mime.startsWith("audio/") -> MediaKind.AUDIO
             else -> MediaKind.VIDEO
         }
-        val e = app.workspace.editor(projectId)
-        val media = e.addMedia(name, kind, durationUs, w, h, sha256 = sha, sizeBytes = file?.length() ?: 0L, ext = ext)
-        // Layers never overlap on one track: a free (or new) one is used, like CapCut.
-        e.addClip(e.laneForImport(trackId, kind, atUs, atUs + durationUs), atUs, durationUs, mediaId = media, name = name.substringBeforeLast('.'))
-        return durationUs
+        val media = app.workspace.editor(projectId).addMedia(name, kind, durationUs, w, h, sha256 = sha, sizeBytes = file?.length() ?: 0L, ext = ext)
+        return Imported(media, kind, durationUs, name)
     }
 }
 

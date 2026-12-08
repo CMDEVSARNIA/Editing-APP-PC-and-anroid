@@ -1,5 +1,7 @@
 package com.editforge.desktop.media
 
+import com.editforge.core.model.Background
+import com.editforge.core.model.BackgroundKind
 import com.editforge.core.model.CameraTrack
 import com.editforge.core.geometry.Homography
 import com.editforge.core.geometry.Pt
@@ -48,8 +50,9 @@ class RenderGraph(
     private val filters = mutableListOf<String>()
 
     /** Media the range needs but this device doesn't have (yet). */
-    val missing: List<Media> = (RenderPlan.visualLayers(project) + RenderPlan.audioLayers(project))
-        .filter { overlaps(it.clip) }.mapNotNull { it.media }.filter { fileOf(it) == null }.distinctBy { it.id }
+    val missing: List<Media> = ((RenderPlan.visualLayers(project) + RenderPlan.audioLayers(project))
+        .filter { overlaps(it.clip) }.mapNotNull { it.media } + RenderPlan.backgroundMedia(project))
+        .filter { fileOf(it) == null }.distinctBy { it.id }
 
     private fun overlaps(c: Clip) = c.endUs > fromUs && c.startUs < toUs
     private fun s(us: Long) = Ffmpeg.secs(us)
@@ -87,13 +90,20 @@ class RenderGraph(
                 val cam = layer.clip.camera?.takeIf { media.kind == MediaKind.VIDEO && media.width > 0 && media.height > 0 }
                 val end = (inp.offUs + inp.lenUs) / 1_000_000.0
                 val retime = "setpts=(PTS-STARTPTS)/${f(speed)}+${f(off)}/TB,"
+                // Canvas fill behind a main-track clip (colour, the clip blurred, or a picture).
+                var src = "[${inp.index}:v]"
+                background(project.backgroundOf(layer.clip), i, inp, retime)?.let { bg ->
+                    if (bg.second) src = "[src$i]"
+                    filters += "[$last][bg$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[b$i]"
+                    last = "b$i"
+                }
                 if (layer.clip.placed) {
                     val rect = LayerGeometry.baseRect(project, layer.clip, width, height) ?: return@forEachIndexed
-                    filters += "[${inp.index}:v]" + chroma(layer.clip) + placed(layer.clip, rect, inp.offUs, inp.lenUs, retime) + "[v$i]"
+                    filters += src + chroma(layer.clip) + placed(layer.clip, rect, inp.offUs, inp.lenUs, retime) + "[v$i]"
                     filters += "[$last][v$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
                 } else {
                     // Chroma key and camera work in source time (t = 0 at the segment's first source frame), before retiming.
-                    filters += "[${inp.index}:v]" + chroma(layer.clip) +
+                    filters += src + chroma(layer.clip) +
                         (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) else "") + retime +
                         (if (cam != null) "" else "scale=$width:$height:force_original_aspect_ratio=decrease,") + "setsar=1[v$i]"
                     filters += "[$last][v$i]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
@@ -167,6 +177,35 @@ class RenderGraph(
         val persp = (0 until 4).joinToString(":") { k -> "x$k='${path(k, true)}':y$k='${path(k, false)}'" }
         return "scale=$cw:$ch,format=yuva420p,pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
             retime + "fps=$fps,perspective=$persp:sense=destination:eval=frame"
+    }
+
+    /**
+     * Adds the filters producing [bg$i] for a background, or returns null when there is none.
+     * The flag says whether the clip's input was split (blur uses the clip itself), so the clip
+     * must read [src$i]. Blur: cover the canvas at quarter size, Gaussian blur, scale up; the Android
+     * renderer does the same steps, so the two look alike.
+     */
+    private fun background(bg: Background, i: Int, inp: Input, retime: String): Pair<String, Boolean>? {
+        val qw = evenAtLeast2(width / 4.0); val qh = evenAtLeast2(height / 4.0)
+        fun cover(w: Int, h: Int) = "scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h"
+        when (bg.kind) {
+            BackgroundKind.NONE -> return null
+            BackgroundKind.COLOR -> filters += "color=c=" + String.format(Locale.US, "0x%06X", bg.color and 0xFFFFFF) +
+                ":s=${width}x$height:r=$fps:d=${s(durationUs)}[bg$i]"
+            BackgroundKind.BLUR -> {
+                filters += "[${inp.index}:v]split=2[src$i][bs$i]"
+                filters += "[bs$i]" + retime + cover(qw, qh) + ",gblur=sigma=${f(bg.sigma)},scale=$width:$height,setsar=1[bg$i]"
+                return "bg$i" to true
+            }
+            BackgroundKind.IMAGE -> {
+                val m = project.media.firstOrNull { it.id == bg.mediaId } ?: return null
+                val file = fileOf(m) ?: return null
+                inputs += listOf("-loop", "1", "-framerate", fps.toString(), "-t", s(inp.lenUs), "-i", file.path)
+                val k = inputCount++
+                filters += "[$k:v]" + cover(width, height) + ",setsar=1,setpts=PTS-STARTPTS+${f(inp.offUs / 1_000_000.0)}/TB[bg$i]"
+            }
+        }
+        return "bg$i" to false
     }
 
     private fun evenAtLeast2(v: Double) = ((v / 2).roundToInt() * 2).coerceAtLeast(2)

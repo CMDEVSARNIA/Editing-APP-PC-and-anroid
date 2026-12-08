@@ -30,6 +30,7 @@ import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.GaussianBlur
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.CompositionPlayer
@@ -44,6 +45,7 @@ import com.editforge.core.media.MediaStore
 import com.editforge.core.model.Clip
 import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.Media
+import com.editforge.core.model.BackgroundKind
 import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
@@ -179,12 +181,17 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     }
 
     /** One piece of a clip: timeline [fromUs, toUs) of [clip], playing [m]. Video items get the clip's look at [outW]×[outH]. */
-    private fun item(p: Project, clip: Clip, m: Media, file: File, fromUs: Long, toUs: Long, fps: Int, audio: Boolean, outW: Int = 0, outH: Int = 0): EditedMediaItem {
+    private fun item(
+        p: Project, clip: Clip, m: Media, file: File, fromUs: Long, toUs: Long, fps: Int, audio: Boolean, outW: Int = 0, outH: Int = 0,
+        /** Video effects in place of the clip's look (the blurred background uses the clip's frames). */
+        video: List<Effect>? = null,
+    ): EditedMediaItem {
         val uri = Uri.fromFile(file)
         val lengthUs = toUs - fromUs
+        val fx = video ?: if (audio) emptyList() else look(p, clip, m, outW, outH)
         if (m.kind == MediaKind.IMAGE) {
             return EditedMediaItem.Builder(MediaItem.Builder().setUri(uri).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
-                .setDurationUs(lengthUs).setFrameRate(fps).setEffects(Effects(emptyList(), look(p, clip, m, outW, outH))).build()
+                .setDurationUs(lengthUs).setFrameRate(fps).setEffects(Effects(emptyList(), fx)).build()
         }
         val srcStart = RenderPlan.sourceTimeUs(clip, fromUs)
         val srcEnd = RenderPlan.sourceTimeUs(clip, toUs)
@@ -194,7 +201,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         return EditedMediaItem.Builder(item)
             .setRemoveAudio(!audio).setRemoveVideo(audio)
             .setSpeed(speedOf(clip.speed))
-            .setEffects(if (audio) Effects(volumeOf(clip.volume), emptyList()) else Effects(emptyList(), look(p, clip, m, outW, outH)))
+            .setEffects(if (audio) Effects(volumeOf(clip.volume), emptyList()) else Effects(emptyList(), fx))
             .build()
     }
 
@@ -270,13 +277,59 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
             .setEffects(Effects(emptyList(), listOf(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT))))
             .build()
 
-    /** One sequence per visual track, top track first, each running the whole project length. */
+    /**
+     * The canvas fill behind main-track clips, as its own sequence under everything: a colour, the
+     * clip blurred (cover at quarter size, Gaussian blur, scale up, like Windows), or a picture.
+     * Null when no clip has one.
+     */
+    private fun backgroundSequence(p: Project, outW: Int, outH: Int): EditedMediaItemSequence? {
+        val main = RenderPlan.visualLayers(p).filter { it.track.id == p.mainTrack?.id }
+        if (main.none { p.backgroundOf(it.clip).kind != BackgroundKind.NONE }) return null
+        val fps = p.canvas.fps
+        val qw = ((outW / 4) / 2 * 2).coerceAtLeast(2); val qh = ((outH / 4) / 2 * 2).coerceAtLeast(2)
+        val cover = Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP)
+        val items = mutableListOf<EditedMediaItem>()
+        var at = 0L
+        for (l in main.sortedBy { it.clip.startUs }) {
+            val start = maxOf(l.clip.startUs, at)
+            if (l.clip.endUs - start < 1_000) continue
+            val bg = p.backgroundOf(l.clip)
+            val len = l.clip.endUs - start
+            val piece: EditedMediaItem = when (bg.kind) {
+                BackgroundKind.NONE -> null
+                BackgroundKind.COLOR -> still(solid("editforge-bg-%06x.png".format(bg.color), Color.rgb(bg.color shr 16 and 255, bg.color shr 8 and 255, bg.color and 255)), len, fps,
+                    listOf(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT)))
+                BackgroundKind.IMAGE -> p.media.firstOrNull { it.id == bg.mediaId }?.let(::fileOf)?.let { f -> still(Uri.fromFile(f), len, fps, listOf(cover)) }
+                BackgroundKind.BLUR -> {
+                    val m = l.media; val f = m?.let(::fileOf)
+                    if (m == null || f == null) null else item(p, l.clip, m, f, start, l.clip.endUs, fps, audio = false, video = listOf(
+                        Presentation.createForWidthAndHeight(qw, qh, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP),
+                        GaussianBlur(bg.sigma.toFloat()),
+                        Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT),
+                    ))
+                }
+            } ?: continue
+            if (start - at >= 1_000) items += gap(start - at, fps, outW, outH, bottom = true)
+            items += piece
+            at = l.clip.endUs
+        }
+        if (items.isEmpty()) return null
+        if (p.durationUs - at >= 1_000) items += gap(p.durationUs - at, fps, outW, outH, bottom = true)
+        return EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
+    }
+
+    private fun still(uri: Uri, lengthUs: Long, fps: Int, effects: List<Effect>) =
+        EditedMediaItem.Builder(MediaItem.Builder().setUri(uri).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
+            .setDurationUs(lengthUs).setFrameRate(fps).setEffects(Effects(emptyList(), effects)).build()
+
+    /** One sequence per visual track, top track first, each running the whole project length; the background last. */
     private fun videoSequences(p: Project, outW: Int, outH: Int): List<EditedMediaItemSequence> {
         val byTrack = RenderPlan.visualLayers(p).groupBy { it.track.id }
         val tracks = p.tracks.filter { it.id in byTrack }
         val total = p.durationUs
+        val background = backgroundSequence(p, outW, outH)
         return tracks.asReversed().mapIndexedNotNull { i, track ->
-            val bottom = i == tracks.size - 1
+            val bottom = i == tracks.size - 1 && background == null
             val items = mutableListOf<EditedMediaItem>()
             var at = 0L
             for (l in byTrack[track.id].orEmpty().sortedBy { it.clip.startUs }) {
@@ -291,7 +344,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
             if (items.isEmpty()) return@mapIndexedNotNull null
             if (total - at >= 1_000) items += gap(total - at, p.canvas.fps, outW, outH, bottom)
             EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
-        }
+        } + listOfNotNull(background)
     }
 
     private fun audioSequences(p: Project): List<EditedMediaItemSequence> =

@@ -59,6 +59,16 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
     /** Adds a file to the timeline. The file stays where it is; phones fetch it by content hash. */
     fun import(projectId: String, trackId: String, atUs: Long, file: File): Long {
         val e = workspace.editor(projectId)
+        val (m, kind, durationUs) = importMedia(projectId, file)
+        // Audio goes on an audio track; layers never overlap on one track (a free or new one is used).
+        val track = e.laneForImport(trackId, kind, atUs, atUs + durationUs)
+        e.addClip(track, atUs, durationUs, mediaId = m, name = file.nameWithoutExtension)
+        return durationUs
+    }
+
+    /** Adds a file to the project's media only (e.g. a background picture). Returns its id, kind and length. */
+    fun importMedia(projectId: String, file: File): Triple<String, MediaKind, Long> {
+        val e = workspace.editor(projectId)
         val ext = file.extension.lowercase()
         val kind = when (ext) {
             in setOf("mp3", "wav", "m4a", "aac", "flac", "ogg") -> MediaKind.AUDIO
@@ -69,10 +79,7 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
         val durationUs = if (kind == MediaKind.IMAGE) 3_000_000 else probe?.durationUs?.takeIf { it > 0 } ?: 5_000_000
         val sha = media.register(file)
         val m = e.addMedia(file.name, kind, durationUs, probe?.width ?: 0, probe?.height ?: 0, sha, file.length(), ext)
-        // Audio goes on an audio track; layers never overlap on one track (a free or new one is used).
-        val track = e.laneForImport(trackId, kind, atUs, atUs + durationUs)
-        e.addClip(track, atUs, durationUs, mediaId = m, name = file.nameWithoutExtension)
-        return durationUs
+        return Triple(m, kind, durationUs)
     }
 
     private fun setting(key: String, default: () -> String): String =

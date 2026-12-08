@@ -32,7 +32,11 @@ object RenderPlan {
 
     /** Media the project uses, without duplicates. */
     fun usedMedia(p: Project): List<Media> =
-        p.tracks.flatMap { it.clips }.mapNotNull { p.mediaOf(it) }.distinctBy { it.id }
+        (p.tracks.flatMap { it.clips }.mapNotNull { p.mediaOf(it) } + backgroundMedia(p)).distinctBy { it.id }
+
+    /** Pictures used as canvas backgrounds by visible main-track clips. */
+    fun backgroundMedia(p: Project): List<Media> =
+        visualLayers(p).mapNotNull { l -> p.backgroundOf(l.clip).mediaId?.let { id -> p.media.firstOrNull { it.id == id } } }
 
     /**
      * Where a point of the canvas (u, v: 0–1) falls in [c]'s source frame (0–1), as the renderers

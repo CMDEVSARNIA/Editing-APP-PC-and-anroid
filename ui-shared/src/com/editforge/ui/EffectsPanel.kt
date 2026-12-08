@@ -243,7 +243,7 @@ private fun BoxScope.Hint(text: String) {
             .background(Night.copy(alpha = 0.85f)).padding(horizontal = 10.dp, vertical = 6.dp))
 }
 
-private val chipColors @Composable get() = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop)
+internal val chipColors @Composable get() = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop)
 
 /** Inspector sections: chroma key and camera tracking for a visual clip. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -402,7 +402,7 @@ private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, medi
 }
 
 @Composable
-private fun KeySlider(label: String, value: Double, range: ClosedFloatingPointRange<Double>,
+internal fun KeySlider(label: String, value: Double, range: ClosedFloatingPointRange<Double>,
                       format: (Double) -> String = { "${(it * 100).toInt()}%" }, onDone: (Double) -> Unit) {
     var v by remember(value) { mutableFloatStateOf(value.toFloat()) }
     Column {

@@ -298,4 +298,27 @@ class DesktopUiTest {
         }
         dir.deleteRecursively()
     }
+
+    /** A landscape clip in a vertical project with the blurred-background fill, on the phone layout. */
+    @Test fun blurredBackgroundOnThePhone() = runDesktopComposeUiTest(412, 892) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui9").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Trip", com.editforge.core.model.Canvas.Vertical)
+            val e = app.workspace.editor(id)
+            val f = File(dir, "Drone.mp4")
+            ff!!.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=s=1280x720:r=30", "-t", "4",
+                "-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", f.path))
+            app.import(id, e.snapshot().mainTrack!!.id, 0, f)
+            val clip = e.snapshot().mainTrack!!.clips.first().id
+            e.setBackground(clip, com.editforge.core.model.Background(com.editforge.core.model.BackgroundKind.BLUR, blur = 0.6))
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = clip) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Background", ignoreCase = true).assertExists()
+            onNodeWithText("Apply to all clips").performScrollTo()
+            waitForIdle()
+            shot("phone-background", screen())
+        }
+        dir.deleteRecursively()
+    }
 }

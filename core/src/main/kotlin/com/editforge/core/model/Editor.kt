@@ -97,6 +97,7 @@ class Editor internal constructor(
                 camera = CameraTrack.decode(f.str("camPath"))?.let { CameraTrack(it, f.double("camZoom") ?: 1.3, f.bool("camKeep")) },
                 transform = Transform(f.double("tx") ?: 0.0, f.double("ty") ?: 0.0, f.double("ts") ?: 1.0, f.double("tr") ?: 0.0),
                 attach = f.str("parent")?.let { Attachment(it, enumOr(f.str("attach"), AttachMode.PIN)) },
+                background = Background.decode(f.str("bg")),
             )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
@@ -110,7 +111,7 @@ class Editor internal constructor(
         return Project(
             doc.projectId, p.str("name") ?: "Untitled",
             Canvas(p.long("w")?.toInt() ?: 1080, p.long("h")?.toInt() ?: 1920, p.long("fps")?.toInt() ?: 30),
-            tracks, media, trackers,
+            tracks, media, trackers, Background.decode(p.str("bg")) ?: Background.NONE,
         )
     }
 
@@ -124,6 +125,15 @@ class Editor internal constructor(
 
     /** Changes the shape of the video (and of the export). Everything on the canvas keeps its relative place. */
     fun setAspect(rw: Int, rh: Int) = setCanvas(Canvas.forRatio(rw, rh, snapshot().canvas.fps))
+
+    /** The canvas fill behind one main-track clip. */
+    fun setBackground(clipId: String, bg: Background) = edit("Change background") { put("clip:$clipId", "bg", bg.encode()) }
+
+    /** CapCut's "Apply to all": the project's fill, and every main-track clip back to using it. */
+    fun setBackgroundForAll(bg: Background) = edit("Background for all clips") {
+        put(projectKey, "bg", bg.encode())
+        snapshot().mainTrack?.clips?.forEach { if (it.background != null) put("clip:${it.id}", "bg", JsonNull) }
+    }
 
     fun addTrack(kind: TrackKind, name: String = nextTrackName(kind)): String = edit("Add track") {
         val id = newId()
@@ -369,7 +379,7 @@ class Editor internal constructor(
 
     companion object {
         private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep",
-            "tx", "ty", "ts", "tr", "parent", "attach")
+            "tx", "ty", "ts", "tr", "parent", "attach", "bg")
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
         /** Aim an import at this to get the first free layer (or audio track), creating one if needed. */
         const val NEW_LAYER = "new-layer"
