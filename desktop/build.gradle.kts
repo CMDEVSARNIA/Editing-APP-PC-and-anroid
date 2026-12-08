@@ -47,6 +47,8 @@ compose.desktop {
 }
 
 tasks.test {
+    // Print assertion messages in the build log, so a CI failure says what went wrong.
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL; events("failed") }
     // Fail on FFmpeg filters the bundled LGPL build lacks, even when the FFmpeg here is a GPL build.
     systemProperty("editforge.lgplOnly", "true")
     // ./gradlew :desktop:test -Peditforge.shots=/some/dir saves UI screenshots.
