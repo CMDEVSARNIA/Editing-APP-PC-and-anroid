@@ -12,6 +12,9 @@ import androidx.compose.ui.layout.ContentScale
 import com.editforge.core.media.MediaStore
 import com.editforge.core.model.Media
 import com.editforge.core.model.Project
+import com.editforge.core.tracking.FrameSource
+import com.editforge.core.tracking.GrayFrame
+import com.editforge.ui.averageRgb
 import com.editforge.ui.ExportState
 import com.editforge.ui.MediaEngine
 import kotlinx.coroutines.CoroutineScope
@@ -87,6 +90,32 @@ class DesktopMediaEngine(
             listOf("-map", "[vout]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 60, work)
         return (w to h) to bytes
     }
+
+    override val frames = FrameSource { m, fromUs, toUs, fps, w, h, onFrame ->
+        val file = fileOf(m) ?: return@FrameSource
+        val p = ff.start(listOf("-ss", Ffmpeg.secs(fromUs), "-t", Ffmpeg.secs(toUs - fromUs), "-i", file.path,
+            "-vf", "fps=$fps,scale=$w:$h,format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "-"), work)
+        try {
+            val input = DataInputStream(p.inputStream.buffered(1 shl 16))
+            var n = 0
+            while (true) {
+                val px = ByteArray(w * h)
+                try { input.readFully(px) } catch (_: EOFException) { break }
+                if (!onFrame(fromUs + n++ * 1_000_000L / fps, GrayFrame(w, h, px))) break
+            }
+        } finally {
+            p.destroyForcibly()
+        }
+    }
+
+    override fun sampleColor(media: Media, sourceUs: Long, nx: Float, ny: Float): Int? = runCatching {
+        val file = fileOf(media) ?: return null
+        val s = 128
+        val rgb = ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-ss", Ffmpeg.secs(sourceUs), "-i", file.path,
+            "-frames:v", "1", "-vf", "scale=$s:$s", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"), 30, work)
+        if (rgb.size < s * s * 3) return null
+        averageRgb(rgb, s, s, nx, ny)
+    }.getOrNull()
 
     private fun renderFrame(p: Project, t: Long): ImageBitmap? {
         val (size, bytes) = renderFrameBgra(p, t)

@@ -5,6 +5,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import com.editforge.core.Workspace
 import com.editforge.core.media.MediaStore
@@ -15,6 +16,7 @@ import com.editforge.desktop.media.Ffmpeg
 import com.editforge.ui.EditForgeTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -112,6 +114,69 @@ class DesktopUiTest {
             waitForIdle(); Thread.sleep(1500); waitForIdle()
             onNodeWithText("Split").assertExists()
             shot("phone-editor", onRoot().captureToImage().toAwtImage())
+        }
+        dir.deleteRecursively()
+    }
+
+    /**
+     * Green screen + camera tracking in the real editor: a landscape clip reframed to vertical by
+     * tracking, a keyed presenter on an overlay track, and the inspector for each.
+     */
+    @Test fun greenScreenAndCameraTracking() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui4").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Studio short", com.editforge.core.model.Canvas.Vertical)
+            val e = app.workspace.editor(id)
+            val main = e.snapshot().tracks.first { it.kind == TrackKind.VIDEO }.id
+            fun make(name: String, vararg args: String) = File(dir, name).also {
+                ff!!.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y") + args + listOf("-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", it.path))
+            }
+            // A subject crossing a wide shot, and a presenter in front of a green screen.
+            val walk = make("Skater.mp4", "-f", "lavfi", "-i", "mandelbrot=s=1280x720:r=30", "-f", "lavfi", "-i", "testsrc=s=200x200:r=30",
+                "-filter_complex", "[0][1]overlay=x='80+t*180':y=300", "-t", "5")
+            val screen = make("Presenter.mp4", "-f", "lavfi", "-i",
+                "color=c=0x00B140:s=1280x720:r=30:d=5,drawbox=x=880:y=330:w=300:h=390:color=0xF2501D:t=fill,drawbox=x=955:y=200:w=150:h=140:color=0xFFD9A0:t=fill")
+            val skater = e.snapshot().let { app.import(id, main, 0, walk); e.snapshot().track(main)!!.clips.first() }
+            val over = e.addTrack(TrackKind.OVERLAY)
+            app.import(id, over, 0, screen)
+            val presenter = e.snapshot().track(over)!!.clips.first()
+            e.trimClip(presenter.id, 1_000_000, 0, 4_000_000)
+
+            val engine = app.engine!!
+            val p = e.snapshot()
+            val track = com.editforge.core.tracking.CameraTracking.run(engine.frames, skater, p.media.first { it.id == skater.mediaId }, 0,
+                com.editforge.core.tracking.NormBox(80f / 1280, 300f / 720, 200f / 1280, 200f / 720))!!
+            e.setCamera(skater.id, track)
+            e.setChroma(presenter.id, com.editforge.core.model.ChromaKey(com.editforge.core.model.ChromaKey.GREEN, similarity = 0.2))
+            e.addClip(e.snapshot().tracks.first { it.kind == TrackKind.TEXT }.id, 1_000_000, 3_000_000, name = "Title", text = "kickflip practice")
+
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = presenter.id) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Chroma key", ignoreCase = true).assertExists()
+            onNodeWithText("Pick colour").assertExists()
+            shot("desktop-chroma", onRoot().captureToImage().toAwtImage())
+        }
+        dir.deleteRecursively()
+    }
+
+    @Test fun trackingInspectorOnThePhoneLayout() = runDesktopComposeUiTest(412, 892) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui5").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Reframe", com.editforge.core.model.Canvas.Vertical)
+            val e = app.workspace.editor(id)
+            val main = e.snapshot().tracks.first { it.kind == TrackKind.VIDEO }.id
+            app.import(id, main, 0, video(dir, "Wide shot.mp4", "testsrc2", 4))
+            val clip = e.snapshot().track(main)!!.clips.first()
+            e.setCamera(clip.id, com.editforge.core.model.CameraTrack(listOf(
+                com.editforge.core.model.TrackSample(0, 0.3f, 0.5f, 0.3f), com.editforge.core.model.TrackSample(4_000_000, 0.7f, 0.5f, 0.3f))))
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = clip.id) } }
+            waitForIdle(); Thread.sleep(1500); waitForIdle()
+            onNodeWithText("Camera tracking", ignoreCase = true).assertExists()
+            onNodeWithText("Remove tracking").performScrollTo()
+            waitForIdle()
+            shot("phone-tracking", onRoot().captureToImage().toAwtImage())
         }
         dir.deleteRecursively()
     }

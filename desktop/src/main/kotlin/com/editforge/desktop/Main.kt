@@ -64,7 +64,7 @@ fun main() {
 }
 
 @Composable
-fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String? = null) {
+fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String? = null, initialClip: String? = null) {
     var open by remember { mutableStateOf(initialProject) }
     val logo = remember { logoPainter() }
     val id = open
@@ -73,7 +73,7 @@ fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String
     } else {
         EditorScreen(app.workspace, id, app.hub, logo, onBack = { app.engine?.pause(); open = null },
             onImport = { track, at -> pickFiles().fold(at) { t, f -> t + app.import(id, track, t, f) } },
-            engine = app.engine)
+            engine = app.engine, initialClip = initialClip)
     }
 }
 

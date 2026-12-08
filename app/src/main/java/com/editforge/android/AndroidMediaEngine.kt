@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -52,7 +53,10 @@ import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
 import com.editforge.core.model.TrackKind
+import com.editforge.core.tracking.FrameSource
+import com.editforge.core.tracking.GrayFrame
 import com.editforge.ui.ExportState
+import com.editforge.ui.averageRgb
 import com.editforge.ui.MediaEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -69,9 +73,9 @@ import kotlin.math.roundToInt
  * are built from the same [Composition], so what plays is what exports.
  *
  * How a project maps to a Composition:
- * - Visual layers are flattened into one video sequence: at any moment the top layer
- *   ([RenderPlan.topVisualAt]) is shown, gaps are black frames. (Windows composites every layer;
- *   on Android a letterboxed overlay hides the layer below. Full multi-layer compositing is a follow-up.)
+ * - Each visual track is its own video sequence, top track first (Media3's compositor draws the
+ *   first sequence on top), padded with transparent frames so lower tracks show through. Every
+ *   item is fitted to the canvas, or framed by camera tracking, and keyed if chroma key is on.
  * - Each unmuted track with sound becomes its own audio sequence, mixed together.
  * - Text is drawn by the shared UI during preview and burned in with an [OverlayEffect] on export.
  *
@@ -96,13 +100,72 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     private var transformer: Transformer? = null
     private var exportJob: Job? = null
 
-    private val blackFrame: Uri by lazy {
-        val f = File(context.cacheDir, "editforge-black.png")
-        if (!f.isFile) f.outputStream().use { Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        Uri.fromFile(f)
+    private fun solid(name: String, color: Int): Uri {
+        val f = File(context.cacheDir, name)
+        if (!f.isFile) f.outputStream().use { Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        return Uri.fromFile(f)
     }
+    private val blackFrame: Uri by lazy { solid("editforge-black.png", Color.BLACK) }
+    private val clearFrame: Uri by lazy { solid("editforge-clear.png", Color.TRANSPARENT) }
 
     private fun fileOf(m: Media): File? = m.sha256?.let { media.file(it) }
+
+    // ---- Analysis (camera tracking, colour picking) ---------------------------------------------
+
+    /** Frames by seeking with MediaMetadataRetriever: simple and works everywhere, but slower than the PC. */
+    override val frames = FrameSource { m, fromUs, toUs, fps, w, h, onFrame ->
+        val file = fileOf(m) ?: return@FrameSource
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(file.absolutePath)
+            val px = IntArray(w * h)
+            var t = fromUs
+            while (t <= toUs) {
+                val bmp = frameAt(r, t, w, h) ?: break
+                bmp.getPixels(px, 0, w, 0, 0, w, h)
+                bmp.recycle()
+                val gray = ByteArray(w * h) { i ->
+                    val c = px[i]
+                    ((((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8).toByte()
+                }
+                if (!onFrame(t, GrayFrame(w, h, gray))) break
+                t += 1_000_000L / fps
+            }
+        } finally {
+            r.release() // not AutoCloseable before Android 10
+        }
+    }
+
+    private fun frameAt(r: MediaMetadataRetriever, timeUs: Long, w: Int, h: Int): Bitmap? {
+        val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1)
+            r.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, w, h)
+        else r.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+        raw ?: return null
+        if (raw.width == w && raw.height == h && raw.config == Bitmap.Config.ARGB_8888) return raw
+        // getScaledFrameAtTime keeps the aspect ratio; analysis frames are exactly w×h.
+        val out = Bitmap.createScaledBitmap(raw, w, h, true).copy(Bitmap.Config.ARGB_8888, false)
+        raw.recycle()
+        return out
+    }
+
+    override fun sampleColor(media: Media, sourceUs: Long, nx: Float, ny: Float): Int? = runCatching {
+        val file = fileOf(media) ?: return null
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(file.absolutePath)
+            val s = 128
+            val bmp = if (media.kind == MediaKind.IMAGE) android.graphics.BitmapFactory.decodeFile(file.absolutePath)?.let {
+                Bitmap.createScaledBitmap(it, s, s, true).copy(Bitmap.Config.ARGB_8888, false)
+            } else frameAt(r, sourceUs, s, s)
+            bmp ?: return null
+            val px = IntArray(s * s).also { bmp.getPixels(it, 0, s, 0, 0, s, s) }
+            val rgb = ByteArray(s * s * 3)
+            for (i in px.indices) { rgb[i * 3] = (px[i] shr 16).toByte(); rgb[i * 3 + 1] = (px[i] shr 8).toByte(); rgb[i * 3 + 2] = px[i].toByte() }
+            averageRgb(rgb, s, s, nx, ny)
+        } finally {
+            r.release()
+        }
+    }.getOrNull()
 
     override fun missing(project: Project): List<Media> = RenderPlan.usedMedia(project).filter { fileOf(it) == null }
 
@@ -120,46 +183,64 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         return listOf(mixer)
     }
 
-    /** One piece of a clip: timeline [fromUs, toUs) of [clip], playing [m]. */
-    private fun item(clip: Clip, m: Media, file: File, fromUs: Long, toUs: Long, fps: Int, audio: Boolean): EditedMediaItem {
+    /** One piece of a clip: timeline [fromUs, toUs) of [clip], playing [m]. Video items get the clip's look at [outW]×[outH]. */
+    private fun item(clip: Clip, m: Media, file: File, fromUs: Long, toUs: Long, fps: Int, audio: Boolean, outW: Int = 0, outH: Int = 0): EditedMediaItem {
         val uri = Uri.fromFile(file)
         val lengthUs = toUs - fromUs
-        return if (m.kind == MediaKind.IMAGE) {
-            EditedMediaItem.Builder(MediaItem.Builder().setUri(uri).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
-                .setDurationUs(lengthUs).setFrameRate(fps).build()
-        } else {
-            val srcStart = RenderPlan.sourceTimeUs(clip, fromUs)
-            val srcEnd = RenderPlan.sourceTimeUs(clip, toUs)
-            val item = MediaItem.Builder().setUri(uri).setClippingConfiguration(
-                MediaItem.ClippingConfiguration.Builder().setStartPositionUs(srcStart).setEndPositionUs(srcEnd).build(),
-            ).build()
-            EditedMediaItem.Builder(item)
-                .setRemoveAudio(!audio).setRemoveVideo(audio)
-                .setSpeed(speedOf(clip.speed))
-                .setEffects(Effects(if (audio) volumeOf(clip.volume) else emptyList(), emptyList()))
-                .build()
+        if (m.kind == MediaKind.IMAGE) {
+            return EditedMediaItem.Builder(MediaItem.Builder().setUri(uri).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
+                .setDurationUs(lengthUs).setFrameRate(fps).setEffects(Effects(emptyList(), look(clip, m, outW, outH))).build()
         }
+        val srcStart = RenderPlan.sourceTimeUs(clip, fromUs)
+        val srcEnd = RenderPlan.sourceTimeUs(clip, toUs)
+        val item = MediaItem.Builder().setUri(uri).setClippingConfiguration(
+            MediaItem.ClippingConfiguration.Builder().setStartPositionUs(srcStart).setEndPositionUs(srcEnd).build(),
+        ).build()
+        return EditedMediaItem.Builder(item)
+            .setRemoveAudio(!audio).setRemoveVideo(audio)
+            .setSpeed(speedOf(clip.speed))
+            .setEffects(if (audio) Effects(volumeOf(clip.volume), emptyList()) else Effects(emptyList(), look(clip, m, outW, outH)))
+            .build()
     }
 
-    private fun gap(lengthUs: Long, fps: Int) =
-        EditedMediaItem.Builder(MediaItem.Builder().setUri(blackFrame).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
-            .setDurationUs(lengthUs).setFrameRate(fps).build()
+    /** Chroma key, then either camera tracking or "fit inside the canvas", ending at exactly the canvas size. */
+    private fun look(clip: Clip, m: Media, outW: Int, outH: Int): List<Effect> {
+        val fx = mutableListOf<Effect>()
+        clip.chroma?.let { fx += ChromaKeyEffect(it) }
+        val cam = clip.camera?.takeIf { m.kind == MediaKind.VIDEO && m.width > 0 && m.height > 0 }
+        fx += if (cam != null) CameraEffect(clip, cam, m, outW, outH)
+        else Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT)
+        return fx
+    }
 
-    private fun videoSequence(p: Project): EditedMediaItemSequence? {
-        val layers = RenderPlan.visualLayers(p)
-        if (layers.isEmpty()) return null
-        val cuts = layers.flatMap { listOf(it.clip.startUs, it.clip.endUs) }.plus(0L).distinct().sorted()
-        val items = mutableListOf<EditedMediaItem>()
-        for ((a, b) in cuts.zipWithNext()) {
-            if (b - a < 1_000) continue
-            val top = RenderPlan.topVisualAt(p, a)
-            val m = top?.media
-            val f = m?.let(::fileOf)
-            items += if (top == null || m == null || f == null) gap(b - a, p.canvas.fps)
-            else item(top.clip, m, f, a, b, p.canvas.fps, audio = false)
+    private fun gap(lengthUs: Long, fps: Int, outW: Int, outH: Int, bottom: Boolean) =
+        EditedMediaItem.Builder(MediaItem.Builder().setUri(if (bottom) blackFrame else clearFrame).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
+            .setDurationUs(lengthUs).setFrameRate(fps)
+            .setEffects(Effects(emptyList(), listOf(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT))))
+            .build()
+
+    /** One sequence per visual track, top track first, each running the whole project length. */
+    private fun videoSequences(p: Project, outW: Int, outH: Int): List<EditedMediaItemSequence> {
+        val byTrack = RenderPlan.visualLayers(p).groupBy { it.track.id }
+        val tracks = p.tracks.filter { it.id in byTrack }
+        val total = p.durationUs
+        return tracks.asReversed().mapIndexedNotNull { i, track ->
+            val bottom = i == tracks.size - 1
+            val items = mutableListOf<EditedMediaItem>()
+            var at = 0L
+            for (l in byTrack[track.id].orEmpty().sortedBy { it.clip.startUs }) {
+                val start = maxOf(l.clip.startUs, at)
+                if (l.clip.endUs - start < 1_000) continue
+                val m = l.media; val f = m?.let(::fileOf)
+                if (m == null || f == null) continue // not on this phone yet: shows as a gap
+                if (start - at >= 1_000) items += gap(start - at, p.canvas.fps, outW, outH, bottom)
+                items += item(l.clip, m, f, start, l.clip.endUs, p.canvas.fps, audio = false, outW = outW, outH = outH)
+                at = l.clip.endUs
+            }
+            if (items.isEmpty()) return@mapIndexedNotNull null
+            if (total - at >= 1_000) items += gap(total - at, p.canvas.fps, outW, outH, bottom)
+            EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
         }
-        if (items.isEmpty()) return null
-        return EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
     }
 
     private fun audioSequences(p: Project): List<EditedMediaItemSequence> =
@@ -181,9 +262,9 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         }
 
     private fun composition(p: Project, width: Int, height: Int, burnText: Boolean): Composition? {
-        val sequences = listOfNotNull(videoSequence(p)) + audioSequences(p)
+        val sequences = videoSequences(p, width, height) + audioSequences(p)
         if (sequences.isEmpty()) return null
-        val video = mutableListOf<Effect>(Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT))
+        val video = mutableListOf<Effect>()
         if (burnText && RenderPlan.textClips(p).isNotEmpty()) video += OverlayEffect(listOf(Captions(p, height)))
         return Composition.Builder(sequences).setEffects(Effects(emptyList(), video)).build()
     }

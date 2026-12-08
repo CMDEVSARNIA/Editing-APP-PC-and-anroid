@@ -52,6 +52,10 @@ data class Clip(
     val speed: Double,
     val volume: Double,
     val text: String?,
+    /** Green/blue-screen removal, or null when off. */
+    val chroma: ChromaKey? = null,
+    /** Camera tracking: the frame follows a subject. Null when off. */
+    val camera: CameraTrack? = null,
 ) {
     val endUs: Long get() = startUs + durationUs
     operator fun contains(timeUs: Long) = timeUs in startUs until endUs
@@ -74,3 +78,22 @@ data class Media(
 )
 
 data class ProjectSummary(val id: String, val name: String, val canvas: Canvas, val clipCount: Int, val durationUs: Long)
+
+/**
+ * Chroma key, matching FFmpeg's `chromakey` + `despill` so both apps key identically.
+ * @param color 0xRRGGBB key colour.
+ * @param similarity how far from the key colour (in chroma) still counts as background, 0.01–1.
+ * @param smoothness soft edge width, 0–1 (0 = hard edge).
+ * @param spill how much of the key colour's tint to remove from the edges of the subject, 0–1.
+ */
+data class ChromaKey(val color: Int, val similarity: Double = 0.25, val smoothness: Double = 0.08, val spill: Double = 0.5) {
+    val r get() = (color shr 16) and 0xFF
+    val g get() = (color shr 8) and 0xFF
+    val b get() = color and 0xFF
+    /** Despill works on the green or the blue channel. */
+    val greenScreen get() = g >= b
+    companion object {
+        const val GREEN = 0x00B140
+        const val BLUE = 0x0047BB
+    }
+}

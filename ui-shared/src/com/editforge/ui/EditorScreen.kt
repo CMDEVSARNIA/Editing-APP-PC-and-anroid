@@ -66,12 +66,14 @@ fun EditorScreen(
     onBack: () -> Unit,
     onImport: (trackId: String, atUs: Long) -> Unit,
     engine: MediaEngine? = null,
+    /** Clip to select when the editor opens. */
+    initialClip: String? = null,
 ) {
     val revision by workspace.revision.collectAsState()
     val peers by hub.peers.collectAsState()
     val editor = remember(projectId) { workspace.editor(projectId) }
     val project = remember(revision, projectId) { editor.snapshot() }
-    var playhead by remember { mutableLongStateOf(0L) }
+    var playhead by remember { mutableLongStateOf(initialClip?.let { editor.snapshot().clip(it)?.startUs?.plus(1_000_000) } ?: 0L) }
     val playing by (engine?.playing ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
     val playPos by (engine?.position ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L) }).collectAsState()
     val exportState by (engine?.export ?: remember { kotlinx.coroutines.flow.MutableStateFlow<ExportState?>(null) }).collectAsState()
@@ -82,10 +84,21 @@ fun EditorScreen(
     val setPlayhead: (Long) -> Unit = { t -> if (playing) engine?.pause(); playhead = t }
     val togglePlay: () -> Unit = { if (playing) engine?.pause() else engine?.play(project, playhead) }
     val missing = remember(project, revision) { engine?.missing(project).orEmpty() }
-    var selected by remember { mutableStateOf<String?>(null) }
+    var selected by remember { mutableStateOf(initialClip) }
     var zoom by remember { mutableFloatStateOf(60f) }
     val clip = selected?.let { project.clip(it) }
     LaunchedEffect(clip == null) { if (clip == null) selected = null }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val effects = remember { EffectsState(scope) }
+    LaunchedEffect(selected) { effects.reset(); effects.message = null }
+    val overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {
+        EffectsOverlay(effects, project, clip, playhead, engine, editor)
+    }
+    val inspector = @Composable { mod: Modifier ->
+        Inspector(clip, project, editor, mod) { c ->
+            EffectsInspector(effects, project, c, playhead, engine, editor, onSeek = setPlayhead)
+        }
+    }
 
     val live = if (peers.isEmpty()) "Only on this device" else "Live with " + peers.joinToString { it.name }
     val actions = EditActions(
@@ -101,6 +114,11 @@ fun EditorScreen(
         import = {
             val main = project.tracks.firstOrNull { it.kind == TrackKind.VIDEO }
             onImport(main?.id ?: editor.addTrack(TrackKind.VIDEO), main?.clips?.maxOfOrNull { it.endUs } ?: 0L)
+        },
+        importOverlay = {
+            // Picture-in-picture / green screen: the new clip goes on an overlay track at the playhead.
+            val over = project.tracks.lastOrNull { it.kind == TrackKind.OVERLAY }
+            onImport(over?.id ?: editor.addTrack(TrackKind.OVERLAY), playhead)
         },
         hasClip = clip != null,
         export = engine?.let { e -> { e.startExport(project) } },
@@ -119,8 +137,8 @@ fun EditorScreen(
             TopBar(project, logo, live, peers.isNotEmpty(), wide, actions, onBack)
             if (wide) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
-                    Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp))
-                    Inspector(clip, project, editor, Modifier.width(300.dp).fillMaxHeight())
+                    Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay)
+                    inspector(Modifier.width(300.dp).fillMaxHeight())
                 }
                 Column(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(horizontal = 16.dp, vertical = 10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -135,7 +153,7 @@ fun EditorScreen(
                     timeline(Modifier.padding(top = 6.dp))
                 }
             } else {
-                Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp))
+                Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), overlay)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(formatTime(playhead) + " / " + formatTime(project.durationUs), color = Mist, fontSize = 12.sp)
                     Grow()
@@ -145,7 +163,7 @@ fun EditorScreen(
                     TextButton(onClick = actions.redo, enabled = actions.canRedo) { Text("Redo") }
                 }
                 Column(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(vertical = 8.dp)) { timeline(Modifier) }
-                if (clip != null) Inspector(clip, project, editor, Modifier.fillMaxWidth().height(170.dp))
+                if (clip != null) inspector(Modifier.fillMaxWidth().height(220.dp))
                 Row(Modifier.fillMaxWidth().background(NightLow).horizontalScroll(rememberScrollState()).padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) { EditTools(actions) }
             }
@@ -207,7 +225,7 @@ private fun ExportSheet(s: ExportState, engine: MediaEngine, modifier: Modifier)
 private class EditActions(
     val canUndo: Boolean, val canRedo: Boolean, val undo: () -> Unit, val redo: () -> Unit,
     val split: () -> Unit, val delete: () -> Unit, val duplicate: () -> Unit,
-    val addText: () -> Unit, val import: () -> Unit, val hasClip: Boolean,
+    val addText: () -> Unit, val import: () -> Unit, val importOverlay: () -> Unit, val hasClip: Boolean,
     val export: (() -> Unit)?, val togglePlay: (() -> Unit)?, val playing: Boolean,
 )
 
@@ -238,6 +256,7 @@ private fun TopBar(project: Project, logo: Painter, live: String, connected: Boo
 @Composable
 private fun EditTools(a: EditActions) {
     QuietButton("+ Media", a.import)
+    QuietButton("+ Overlay", a.importOverlay)
     QuietButton("+ Text", a.addText)
     QuietButton("Split", a.split, a.hasClip)
     QuietButton("Duplicate", a.duplicate, a.hasClip)
@@ -249,6 +268,7 @@ private fun EditTools(a: EditActions) {
 private fun Preview(
     project: Project, playheadUs: Long, engine: MediaEngine?, missing: List<com.editforge.core.model.Media>,
     transfers: Map<String, com.editforge.core.sync.Transfer>, modifier: Modifier,
+    overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
 ) {
     val texts = project.tracks.filter { it.kind == TrackKind.TEXT }.flatMap { it.clips }.filter { playheadUs in it }
     val hasVisual = com.editforge.core.model.RenderPlan.topVisualAt(project, playheadUs) != null
@@ -264,6 +284,7 @@ private fun Preview(
                 Text(t.text.orEmpty(), color = Snow, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 48.dp, start = 12.dp, end = 12.dp))
             }
+            overlay()
             if (missing.isNotEmpty()) {
                 val t = missing.firstNotNullOfOrNull { m -> m.sha256?.let { transfers[it] } }
                 val label = if (t != null && t.total > 0) "Getting ${t.name} from your other device · ${(t.received * 100 / t.total)}%"
@@ -277,7 +298,8 @@ private fun Preview(
 }
 
 @Composable
-private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.model.Editor, modifier: Modifier) {
+private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.model.Editor, modifier: Modifier,
+                      extra: @Composable (Clip) -> Unit = {}) {
     Column(
         modifier.background(NightLow).border(BorderStroke(1.dp, Color(0xFF232832))).verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -308,6 +330,7 @@ private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.
             var vol by remember(clip.id) { mutableFloatStateOf(clip.volume.toFloat()) }
             Slider(vol, { vol = it }, valueRange = 0f..2f, onValueChangeFinished = { editor.setVolume(clip.id, vol.toDouble()) },
                 colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember))
+            extra(clip)
         }
     }
 }

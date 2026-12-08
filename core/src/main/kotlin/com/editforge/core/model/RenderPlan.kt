@@ -34,4 +34,27 @@ object RenderPlan {
     /** Media the project uses, without duplicates. */
     fun usedMedia(p: Project): List<Media> =
         p.tracks.flatMap { it.clips }.mapNotNull { p.mediaOf(it) }.distinctBy { it.id }
+
+    /**
+     * Where a point of the canvas (u, v: 0–1) falls in [c]'s source frame (0–1), as the renderers
+     * draw it: fitted and centred, or through the camera-tracking window. Null if outside the picture.
+     */
+    fun canvasToSource(c: Clip, m: Media, canvas: Canvas, u: Double, v: Double, timeUs: Long): Pair<Double, Double>? {
+        val cam = c.camera
+        if (cam != null && m.kind == MediaKind.VIDEO && m.width > 0 && m.height > 0) {
+            val r = cam.cropAt(sourceTimeUs(c, timeUs.coerceIn(c.startUs, c.endUs - 1)), m.width, m.height, canvas.width, canvas.height)
+            return (r.x + u * r.w) to (r.y + v * r.h)
+        }
+        if (m.width <= 0 || m.height <= 0) return u to v
+        val mediaAspect = m.width.toDouble() / m.height
+        val canvasAspect = canvas.width.toDouble() / canvas.height
+        val (x, y) = if (mediaAspect > canvasAspect) {
+            val hf = canvasAspect / mediaAspect
+            u to (v - (1 - hf) / 2) / hf
+        } else {
+            val wf = mediaAspect / canvasAspect
+            (u - (1 - wf) / 2) / wf to v
+        }
+        return if (x in 0.0..1.0 && y in 0.0..1.0) x to y else null
+    }
 }

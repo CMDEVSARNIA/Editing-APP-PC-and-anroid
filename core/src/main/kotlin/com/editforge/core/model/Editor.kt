@@ -90,7 +90,12 @@ class Editor internal constructor(
         }
         val clips = doc.entitiesOf("clip").filterNot { it.value.bool("deleted") }.map { (id, f) ->
             Clip(id, f.str("track") ?: "", f.str("media"), f.str("name") ?: "Clip", f.long("start") ?: 0,
-                f.long("in") ?: 0, f.long("dur") ?: 0, f.double("speed") ?: 1.0, f.double("volume") ?: 1.0, f.str("text"))
+                f.long("in") ?: 0, f.long("dur") ?: 0, f.double("speed") ?: 1.0, f.double("volume") ?: 1.0, f.str("text"),
+                chroma = f.long("keyColor")?.let { c ->
+                    ChromaKey(c.toInt() and 0xFFFFFF, f.double("keySim") ?: 0.25, f.double("keySmooth") ?: 0.08, f.double("keySpill") ?: 0.5)
+                },
+                camera = CameraTrack.decode(f.str("camPath"))?.let { CameraTrack(it, f.double("camZoom") ?: 1.3, f.bool("camKeep")) },
+            )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
             Track(id, enumOr(f.str("kind"), TrackKind.VIDEO), f.str("name") ?: "Track", f.double("order") ?: 0.0,
@@ -177,6 +182,7 @@ class Editor internal constructor(
         put(k, "start", atUs); put(k, "in", clip.inUs + (leftDur * clip.speed).toLong())
         put(k, "dur", clip.durationUs - leftDur); put(k, "speed", clip.speed); put(k, "volume", clip.volume)
         if (clip.text != null) put(k, "text", clip.text)
+        copyLook(clipId, k)
         put("clip:$clipId", "dur", leftDur)
         id
     }
@@ -202,7 +208,36 @@ class Editor internal constructor(
         put(k, "start", clip.endUs); put(k, "in", clip.inUs); put(k, "dur", clip.durationUs)
         put(k, "speed", clip.speed); put(k, "volume", clip.volume)
         if (clip.text != null) put(k, "text", clip.text)
+        copyLook(clipId, k)
         id
+    }
+
+    /** Copies chroma key and camera tracking (stored in source time, so it stays right after a split). */
+    private fun Tx.copyLook(fromClipId: String, toKey: String) {
+        val f = doc.entitiesOf("clip")[fromClipId] ?: return
+        for (field in LOOK_FIELDS) f[field]?.let { if (it != JsonNull) put(toKey, field, it) }
+    }
+
+    /** Chroma key on/off and settings. Null turns it off; the sliders' last values are kept for next time. */
+    fun setChroma(clipId: String, key: ChromaKey?) = edit(if (key == null) "Chroma key off" else "Chroma key") {
+        val k = "clip:$clipId"
+        if (key == null) { put(k, "keyColor", JsonNull); return@edit }
+        put(k, "keyColor", key.color.toLong() and 0xFFFFFF)
+        put(k, "keySim", key.similarity.coerceIn(0.01, 1.0))
+        put(k, "keySmooth", key.smoothness.coerceIn(0.0, 1.0))
+        put(k, "keySpill", key.spill.coerceIn(0.0, 1.0))
+    }
+
+    /** Stores a camera track (or removes it with null). */
+    fun setCamera(clipId: String, track: CameraTrack?) = edit(if (track == null) "Remove camera tracking" else "Camera tracking") {
+        val k = "clip:$clipId"
+        put(k, "camPath", track?.encode())
+        if (track != null) { put(k, "camZoom", track.zoom.coerceIn(1.0, CameraTrack.MAX_ZOOM)); put(k, "camKeep", track.keepSize) }
+    }
+
+    /** Changes how tight the tracked camera frames the subject, without tracking again. */
+    fun setCameraFraming(clipId: String, zoom: Double, keepSize: Boolean) = edit("Camera framing") {
+        put("clip:$clipId", "camZoom", zoom.coerceIn(1.0, CameraTrack.MAX_ZOOM)); put("clip:$clipId", "camKeep", keepSize)
     }
 
     fun deleteClip(clipId: String) = edit("Delete clip") { put("clip:$clipId", "deleted", true) }
@@ -220,6 +255,7 @@ class Editor internal constructor(
     private val projectKey get() = "project:${doc.projectId}"
 
     companion object {
+        private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep")
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
         private fun defaultTrackName(kind: TrackKind) = when (kind) {
             TrackKind.VIDEO -> "Main"; TrackKind.OVERLAY -> "Overlay"; TrackKind.AUDIO -> "Audio"

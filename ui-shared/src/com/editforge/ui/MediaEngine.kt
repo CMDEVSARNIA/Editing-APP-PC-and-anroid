@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.editforge.core.model.Media
 import com.editforge.core.model.Project
+import com.editforge.core.tracking.FrameSource
 import kotlinx.coroutines.flow.StateFlow
 
 /** Export progress for the export sheet. */
@@ -45,4 +46,21 @@ interface MediaEngine {
 
     /** True if this engine draws text clips itself (Windows: burned in by FFmpeg). */
     val drawsText: Boolean
+
+    /** Decodes small grayscale frames for camera tracking. */
+    val frames: FrameSource
+
+    /** The colour (0xRRGGBB) at (nx, ny) (0–1) of [media] at source time [sourceUs], for the chroma key picker. Blocking. */
+    fun sampleColor(media: Media, sourceUs: Long, nx: Float, ny: Float): Int?
+}
+
+/** Average colour of the 5×5 pixels around (nx, ny) in a packed RGB image; 0xRRGGBB. */
+fun averageRgb(rgb: ByteArray, w: Int, h: Int, nx: Float, ny: Float): Int {
+    val cx = (nx * w).toInt().coerceIn(0, w - 1); val cy = (ny * h).toInt().coerceIn(0, h - 1)
+    var r = 0; var g = 0; var b = 0; var n = 0
+    for (y in (cy - 2).coerceAtLeast(0)..(cy + 2).coerceAtMost(h - 1)) for (x in (cx - 2).coerceAtLeast(0)..(cx + 2).coerceAtMost(w - 1)) {
+        val i = (y * w + x) * 3
+        r += rgb[i].toInt() and 0xFF; g += rgb[i + 1].toInt() and 0xFF; b += rgb[i + 2].toInt() and 0xFF; n++
+    }
+    return ((r / n) shl 16) or ((g / n) shl 8) or (b / n)
 }
