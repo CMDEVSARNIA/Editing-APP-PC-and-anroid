@@ -141,6 +141,8 @@ data class Clip(
     val style: TextStyle = TextStyle.DEFAULT,
     /** In / out / loop animations; null when none. */
     val animations: Animations? = null,
+    /** Filter, colour adjustments and video effects. */
+    val look: Look = Look.NONE,
 ) {
     /** Whether the layer is drawn through [LayerGeometry] (moved, attached, animated, see-through) rather than simply fitted. */
     val placed: Boolean get() = camera == null &&

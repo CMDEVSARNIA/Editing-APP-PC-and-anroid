@@ -95,6 +95,21 @@ UI at phone size, the same composables the APK runs).
   spin), **Out** (fade, shrink, slide down, slide right, zoom in), each with its own length, and **Loop**
   (pulse, wiggle, float, shake) for the whole clip. They stack on top of keyframes, so you can keyframe
   the path and still pop in at the start.
+- **Inspector tabs** (as CapCut's bottom bar): **Text · Edit · Filters · Adjust · Effects · Animation**.
+  The tab you're on stays open when you select another clip.
+- **Filters:** 12 one-tap colour looks (Vivid, Warm, Cool, B&W, Noir, Vintage, Film, Cinematic, Pastel,
+  Moody, Golden, Faded), each chip previewing how it treats sky, skin, leaves and shadow, with a
+  **Strength** slider and **Apply look to all clips on this track**.
+- **Adjust:** brightness, contrast, saturation, exposure, temperature, tint, highlights, shadows,
+  fade, vignette and sharpen.
+- **Effects:** mirror, pixelate, blur, RGB split and film grain, each with an amount (shake and zoom
+  pulse are loop animations). Effects keep transparency, so they work on keyed green-screen layers.
+- **How both apps get the same colours:** the filter and colour sliders are one function in shared
+  code that becomes a 33×33×33 colour lookup table; Windows gives it to FFmpeg's `lut3d`, Android to
+  Media3's `SingleColorLut`. The Windows tests check rendered pixels against that function. Spatial
+  effects use the same sizes (fractions of the frame) and formulas on both: FFmpeg `pixelize`, `gblur`,
+  `convolution`, `rgbashift`, a cos⁴ vignette mask and `noise` on Windows; small GL shaders on Android.
+  A blurred background fill takes the clip's colour grade, so it matches the picture.
 - **Surface tracking (like a corner-pin track in After Effects or Mocha):** select the footage,
   **Track a surface**, drag a rectangle over a flat thing (screen, sign, wall, table), drag its corners
   onto the thing's corners, **Track**. EditForge follows that surface through the whole clip,
@@ -138,7 +153,14 @@ UI at phone size, the same composables the APK runs).
   noticeably slower than the PC (estimate: 1–2 minutes for a minute of video).
 - Export resolution is fixed at the 1080-class size (no 720p/2K/4K choice yet).
 - **No proxies yet:** phones download every file of every project, full size.
-- No video effects, transitions, filters, captions or AI yet (filters and effects are next).
+- Looks apply to footage and pictures, not to text, and can't be keyframed yet. No custom LUT
+  (.cube) import yet, and no effect track (CapCut's adjustment layer over several clips): a look
+  belongs to one clip, with "Apply to all" for the track.
+- On Android the colour table is 8-bit (Windows: floating point), grain is a different random
+  pattern, pixelate averages 16 samples per block instead of every pixel, and big blurs use spread-out
+  taps, so the phone can differ from the PC by a level or two, or show faint banding on very strong
+  blur. Untested on a device, like the rest of Android.
+- No transitions, captions or AI yet.
 - Sync is LAN-only and **the connection is not encrypted** (the pairing code keeps strangers out, but
   don't use it on untrusted networks). Pinned TLS with QR pairing is next.
 
@@ -193,7 +215,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations. Next: filters and colour adjustments, video effects, export resolution choice, LUTs, masks, blend modes, transitions, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. Next: transitions, export resolution choice, LUT import, effect track, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |

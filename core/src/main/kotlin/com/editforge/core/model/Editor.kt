@@ -102,6 +102,7 @@ class Editor internal constructor(
                 keyframes = Keyframes.decode(f.str("kf"), smooth = !f.bool("kfLinear")),
                 style = TextStyle.decode(f.str("style")) ?: TextStyle.DEFAULT,
                 animations = Animations.decode(f.str("anim")),
+                look = Look.decode(f.str("look")) ?: Look.NONE,
             )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
@@ -347,6 +348,17 @@ class Editor internal constructor(
 
     fun setAnimations(clipId: String, a: Animations) = edit("Animation") { put("clip:$clipId", "anim", if (a.isEmpty) null else a.encode()) }
 
+    fun setLook(clipId: String, look: Look, label: String = "Look") =
+        edit(label) { put("clip:$clipId", "look", if (look.isEmpty) null else look.encode()) }
+
+    /** CapCut's "Apply to all": the same look on every clip of the clip's track. */
+    fun applyLookToTrack(clipId: String) = edit("Apply look to all") {
+        val p = snapshot()
+        val c = p.clip(clipId) ?: return@edit
+        val v = if (c.look.isEmpty) null else c.look.encode()
+        p.track(c.trackId)?.clips?.forEach { put("clip:${it.id}", "look", v) }
+    }
+
     fun setOpacity(clipId: String, opacity: Double) = edit("Opacity") { put("clip:$clipId", "op", opacity.coerceIn(0.0, 1.0)) }
 
     /**
@@ -438,7 +450,7 @@ class Editor internal constructor(
 
     companion object {
         private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep",
-            "tx", "ty", "ts", "tr", "parent", "attach", "bg", "op", "kf", "kfLinear", "style", "anim")
+            "tx", "ty", "ts", "tr", "parent", "attach", "bg", "op", "kf", "kfLinear", "style", "anim", "look")
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
         /** Aim an import at this to get the first free layer (or audio track), creating one if needed. */
         const val NEW_LAYER = "new-layer"

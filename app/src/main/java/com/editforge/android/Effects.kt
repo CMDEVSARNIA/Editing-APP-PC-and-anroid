@@ -12,8 +12,12 @@ import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.MatrixTransformation
+import androidx.media3.effect.SingleColorLut
+import androidx.media3.common.Effect
 import com.editforge.core.model.CameraTrack
 import com.editforge.core.model.ChromaKey
+import com.editforge.core.model.EffectKind
+import com.editforge.core.model.Look
 import com.editforge.core.model.Clip
 import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.Project
@@ -23,7 +27,8 @@ import com.editforge.core.model.RenderPlan
 /**
  * Chroma key as a Media3 shader, written to match the Windows renderer (FFmpeg `chromakey` with
  * `blend`, then `despill` with mix 0.5): same chroma distance, same soft edge, same spill removal.
- * Media3 hands SDR frames over as linear RGB, so the maths runs on gamma-encoded values like FFmpeg's.
+ * Media3's default SDR working space keeps frames gamma-encoded (its input shader passes SDR colours
+ * through unchanged), which is what FFmpeg's maths runs on too, so no conversion is needed.
  */
 @UnstableApi
 class ChromaKeyEffect(private val key: ChromaKey) : GlEffect {
@@ -89,7 +94,7 @@ uniform float uGreen;
 varying vec2 vTexSamplingCoord;
 void main() {
   vec4 src = texture2D(uTexSampler, vTexSamplingCoord);
-  vec3 c = pow(max(src.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+  vec3 c = src.rgb;
   float u = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b + 0.5;
   float v = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b + 0.5;
   vec2 d = vec2(u, v) - uKeyUV;
@@ -100,7 +105,7 @@ void main() {
   } else {
     c.b -= uSpill * max(c.b - 0.5 * (c.r + c.g), 0.0);
   }
-  gl_FragColor = vec4(pow(max(c, vec3(0.0)), vec3(2.2)), src.a * a);
+  gl_FragColor = vec4(clamp(c, 0.0, 1.0), src.a * a);
 }
 """
     }
@@ -206,3 +211,203 @@ class CornerPinEffect(
         return Matrix().apply { setPolyToPoly(src, 0, dst, 0, 4) }
     }
 }
+
+/**
+ * A clip's [Look] as Media3 effects, in the Windows renderer's order: mirror, pixelate, blur, colour
+ * LUT (the same table, from [Look.cube]), sharpen, RGB split, vignette, grain. Sizes come from the
+ * frame each shader is given, through the same [Look] formulas FFmpeg's filters are set up with.
+ */
+@UnstableApi
+fun lookEffects(look: Look): List<Effect> {
+    if (look.isEmpty) return emptyList()
+    val fx = mutableListOf<Effect>()
+    if (look.effect(EffectKind.MIRROR) != null) fx += ShaderEffect(MIRROR) { _, _, _, _ -> }
+    look.effect(EffectKind.PIXELATE)?.takeIf { it.amount > 0 }?.let { e ->
+        fx += ShaderEffect(PIXELATE) { p, _, w, h -> val b = Look.pixelBlock(e.amount, h).toFloat(); p.setFloatsUniform("uBlock", floatArrayOf(b / w, b / h)) }
+    }
+    look.effect(EffectKind.BLUR)?.takeIf { it.amount > 0 }?.let { e ->
+        for (horizontal in listOf(true, false)) fx += ShaderEffect(BLUR) { p, _, w, h ->
+            // 25 taps across ±3σ: one pixel apart for small blurs, spread out (with filtering) for big ones.
+            val sigma = Look.blurSigma(e.amount, h).toFloat().coerceAtLeast(0.01f)
+            val spacing = maxOf(1f, sigma / 4f)
+            p.setFloatsUniform("uStep", if (horizontal) floatArrayOf(spacing / w, 0f) else floatArrayOf(0f, spacing / h))
+            p.setFloatUniform("uSigma", sigma / spacing)
+        }
+    }
+    if (look.hasColor) {
+        val n = Look.LUT_SIZE
+        val c = look.cube(n)
+        fun b(v: Float) = (v * 255f + 0.5f).toInt().coerceIn(0, 255)
+        fx += SingleColorLut.createFromCube(Array(n) { r -> Array(n) { g -> IntArray(n) { bl ->
+            val k = ((r * n + g) * n + bl) * 3
+            (0xFF shl 24) or (b(c[k]) shl 16) or (b(c[k + 1]) shl 8) or b(c[k + 2])
+        } } })
+    }
+    val q = Look.sharpenKernel(look.adjust.sharpen)[0].let { -it }
+    if (q > 0) fx += ShaderEffect(SHARPEN) { p, _, w, h ->
+        p.setFloatsUniform("uTexel", floatArrayOf(1f / w, 1f / h)); p.setFloatUniform("uQ", q.toFloat())
+    }
+    look.effect(EffectKind.RGB_SPLIT)?.takeIf { it.amount > 0 }?.let { e ->
+        fx += ShaderEffect(RGB_SPLIT) { p, _, w, _ -> p.setFloatUniform("uShift", Look.rgbShift(e.amount, w).toFloat() / w) }
+    }
+    if (look.adjust.vignette > 0) fx += ShaderEffect(VIGNETTE) { p, _, w, h ->
+        p.setFloatsUniform("uSize", floatArrayOf(w.toFloat(), h.toFloat())); p.setFloatUniform("uAngle", Look.vignetteAngle(look.adjust.vignette).toFloat())
+    }
+    look.effect(EffectKind.GRAIN)?.takeIf { it.amount > 0 }?.let { e ->
+        fx += ShaderEffect(GRAIN) { p, t, w, h ->
+            p.setFloatsUniform("uSize", floatArrayOf(w.toFloat(), h.toFloat()))
+            p.setFloatUniform("uSeed", ((t / 33_333) % 997).toFloat() * 1.37f)
+            p.setFloatUniform("uStrength", Look.grainStrength(e.amount) / 255f)
+        }
+    }
+    return fx
+}
+
+/** Just the look's colour grade (its LUT), e.g. for the blurred fill behind a graded clip. */
+@UnstableApi
+fun colorOnly(look: Look): List<Effect> = if (look.hasColor) lookEffects(Look(look.filter, look.strength, look.adjust.copy(vignette = 0.0, sharpen = 0.0))) else emptyList()
+
+/** A one-pass fragment shader effect; [bind] sets its uniforms for each frame (program, time µs, width, height). */
+@UnstableApi
+class ShaderEffect(private val fragment: String, private val bind: (GlProgram, Long, Int, Int) -> Unit) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = ShaderProgram(fragment, bind, useHdr)
+}
+
+@UnstableApi
+private class ShaderProgram(fragment: String, private val bind: (GlProgram, Long, Int, Int) -> Unit, useHdr: Boolean) : BaseGlShaderProgram(useHdr, 1) {
+    private val program: GlProgram = try {
+        GlProgram(ChromaKeyProgram.VERTEX, fragment)
+    } catch (e: GlUtil.GlException) {
+        throw VideoFrameProcessingException(e)
+    }
+    private var w = 1
+    private var h = 1
+
+    init {
+        program.setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+    }
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size { w = inputWidth; h = inputHeight; return Size(inputWidth, inputHeight) }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        try {
+            program.use()
+            program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            bind(program, presentationTimeUs, w, h)
+            program.bindAttributesAndUniforms()
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e, presentationTimeUs)
+        }
+    }
+
+    override fun release() {
+        super.release()
+        try { program.delete() } catch (e: GlUtil.GlException) { throw VideoFrameProcessingException(e) }
+    }
+}
+
+// Texture y runs upwards; FFmpeg's rows run downwards, so block grids are anchored at the top like FFmpeg's.
+private const val HEAD = """
+precision highp float;
+uniform sampler2D uTexSampler;
+varying vec2 vTexSamplingCoord;
+"""
+
+private const val MIRROR = HEAD + """
+void main() {
+  vec2 p = vTexSamplingCoord;
+  if (p.x > 0.5) p.x = 1.0 - p.x;
+  gl_FragColor = texture2D(uTexSampler, p);
+}
+"""
+
+/** FFmpeg `pixelize` (block average): 4×4 samples per block. */
+private const val PIXELATE = HEAD + """
+uniform vec2 uBlock;
+void main() {
+  vec2 p = vec2(vTexSamplingCoord.x, 1.0 - vTexSamplingCoord.y);
+  vec2 cell = floor(p / uBlock) * uBlock;
+  vec2 size = min(uBlock, vec2(1.0) - cell);
+  vec4 s = vec4(0.0);
+  for (int j = 0; j < 4; j++) {
+    for (int i = 0; i < 4; i++) {
+      vec2 q = cell + (vec2(float(i), float(j)) + 0.5) * 0.25 * size;
+      s += texture2D(uTexSampler, vec2(q.x, 1.0 - q.y));
+    }
+  }
+  gl_FragColor = s / 16.0;
+}
+"""
+
+/** One direction of a Gaussian blur (FFmpeg `gblur`); run twice. */
+private const val BLUR = HEAD + """
+uniform vec2 uStep;
+uniform float uSigma;
+void main() {
+  vec4 sum = vec4(0.0);
+  float total = 0.0;
+  for (int i = -12; i <= 12; i++) {
+    float x = float(i);
+    float k = exp(-0.5 * x * x / (uSigma * uSigma));
+    sum += k * texture2D(uTexSampler, vTexSamplingCoord + uStep * x);
+    total += k;
+  }
+  gl_FragColor = sum / total;
+}
+"""
+
+/** The 3×3 kernel of [Look.sharpenKernel] (FFmpeg `convolution` on R, G, B), alpha untouched. */
+private const val SHARPEN = HEAD + """
+uniform vec2 uTexel;
+uniform float uQ;
+void main() {
+  vec2 p = vTexSamplingCoord;
+  vec4 c = texture2D(uTexSampler, p);
+  vec3 e = texture2D(uTexSampler, p + vec2(uTexel.x, 0.0)).rgb + texture2D(uTexSampler, p - vec2(uTexel.x, 0.0)).rgb
+         + texture2D(uTexSampler, p + vec2(0.0, uTexel.y)).rgb + texture2D(uTexSampler, p - vec2(0.0, uTexel.y)).rgb;
+  vec3 k = texture2D(uTexSampler, p + uTexel).rgb + texture2D(uTexSampler, p - uTexel).rgb
+         + texture2D(uTexSampler, p + vec2(uTexel.x, -uTexel.y)).rgb + texture2D(uTexSampler, p + vec2(-uTexel.x, uTexel.y)).rgb;
+  vec3 rgb = (c.rgb * (64.0 + 12.0 * uQ) - 2.0 * uQ * e - uQ * k) / 64.0;
+  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), c.a);
+}
+"""
+
+/** FFmpeg `rgbashift` with red moved left and blue right. */
+private const val RGB_SPLIT = HEAD + """
+uniform float uShift;
+void main() {
+  vec2 p = vTexSamplingCoord;
+  vec4 c = texture2D(uTexSampler, p);
+  float r = texture2D(uTexSampler, vec2(min(p.x + uShift, 1.0), p.y)).r;
+  float b = texture2D(uTexSampler, vec2(max(p.x - uShift, 0.0), p.y)).b;
+  gl_FragColor = vec4(r, c.g, b, c.a);
+}
+"""
+
+/** [Look.vignetteFactor]: cos⁴ falloff from the centre. */
+private const val VIGNETTE = HEAD + """
+uniform vec2 uSize;
+uniform float uAngle;
+void main() {
+  vec4 c = texture2D(uTexSampler, vTexSamplingCoord);
+  float d = length((vTexSamplingCoord - 0.5) * uSize) / length(uSize * 0.5);
+  float f = cos(min(uAngle * d, 1.5707963));
+  f = f * f;
+  f = f * f;
+  gl_FragColor = vec4(c.rgb * f, c.a);
+}
+"""
+
+/** Uniform brightness noise that changes every frame (FFmpeg `noise` on luma, temporal + uniform). */
+private const val GRAIN = HEAD + """
+uniform vec2 uSize;
+uniform float uSeed;
+uniform float uStrength;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void main() {
+  vec4 c = texture2D(uTexSampler, vTexSamplingCoord);
+  float n = hash(floor(vTexSamplingCoord * uSize) + vec2(uSeed, uSeed * 0.61)) - 0.5;
+  gl_FragColor = vec4(clamp(c.rgb + n * uStrength, 0.0, 1.0), c.a);
+}
+"""

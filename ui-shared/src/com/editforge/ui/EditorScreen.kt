@@ -76,6 +76,8 @@ fun EditorScreen(
     fontFor: ((com.editforge.core.model.TextFont) -> androidx.compose.ui.text.font.FontFamily?)? = null,
     /** Clip to select when the editor opens. */
     initialClip: String? = null,
+    /** The inspector tab to open on (screenshots and tests). */
+    initialTab: InspectorTab? = null,
 ) {
     val revision by workspace.revision.collectAsState()
     val peers by hub.peers.collectAsState()
@@ -94,6 +96,7 @@ fun EditorScreen(
     val missing = remember(project, revision) { engine?.missing(project).orEmpty() }
     var selected by remember { mutableStateOf(initialClip) }
     var zoom by remember { mutableFloatStateOf(60f) }
+    var inspectorTab by remember { mutableStateOf(initialTab) }
     val clip = selected?.let { project.clip(it) }
     LaunchedEffect(clip == null) { if (clip == null) selected = null }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -103,11 +106,22 @@ fun EditorScreen(
         EffectsOverlay(effects, project, clip, playhead, engine, editor)
     }
     val inspector = @Composable { mod: Modifier ->
-        Inspector(clip, project, editor, mod) { c ->
-            if (!c.text.isNullOrEmpty() || project.track(c.trackId)?.kind == TrackKind.TEXT) TextSection(c, editor, fontFor)
-            BackgroundSection(project, c, editor, onPickImage)
-            EffectsInspector(effects, project, c, playhead, engine, editor, onSeek = setPlayhead)
-            if (project.track(c.trackId)?.kind != TrackKind.AUDIO && c.camera == null) AnimationSection(c, editor)
+        val tabs = clip?.let { inspectorTabs(project, it) }.orEmpty()
+        // The tab stays put when another clip is selected, as in CapCut, if that clip has it.
+        val current = inspectorTab?.takeIf { it in tabs } ?: tabs.firstOrNull()
+        Inspector(clip, project, editor, mod, basics = current == InspectorTab.EDIT,
+            tabs = { if (tabs.size > 1 && current != null) InspectorTabs(tabs, current) { inspectorTab = it } }) { c ->
+            when (current) {
+                InspectorTab.TEXT -> TextSection(c, editor, fontFor)
+                InspectorTab.EDIT, null -> {
+                    BackgroundSection(project, c, editor, onPickImage)
+                    EffectsInspector(effects, project, c, playhead, engine, editor, onSeek = setPlayhead)
+                }
+                InspectorTab.FILTERS -> FilterSection(c, editor)
+                InspectorTab.ADJUST -> AdjustSection(c, editor)
+                InspectorTab.EFFECTS -> VideoEffectsSection(c, editor)
+                InspectorTab.ANIMATION -> AnimationSection(c, editor)
+            }
         }
     }
 
@@ -354,9 +368,21 @@ private fun Preview(
     }
 }
 
+private fun inspectorTabs(project: Project, c: Clip): List<InspectorTab> {
+    val kind = project.track(c.trackId)?.kind
+    val picture = c.mediaId?.let { id -> project.media.firstOrNull { it.id == id } }?.kind.let { it != null && it != com.editforge.core.model.MediaKind.AUDIO }
+    return buildList {
+        if (!c.text.isNullOrEmpty() || kind == TrackKind.TEXT) add(InspectorTab.TEXT)
+        add(InspectorTab.EDIT)
+        if (picture) { add(InspectorTab.FILTERS); add(InspectorTab.ADJUST); add(InspectorTab.EFFECTS) }
+        if (kind != TrackKind.AUDIO && c.camera == null) add(InspectorTab.ANIMATION)
+    }
+}
+
+/** The clip panel: name and timing, the [tabs] row, speed and volume when [basics], then the tab's [extra] content. */
 @Composable
 private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.model.Editor, modifier: Modifier,
-                      extra: @Composable (Clip) -> Unit = {}) {
+                      basics: Boolean = true, tabs: @Composable () -> Unit = {}, extra: @Composable (Clip) -> Unit = {}) {
     Column(
         modifier.background(NightLow).border(BorderStroke(1.dp, Color(0xFF232832))).verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -372,23 +398,29 @@ private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.
         val kind = project.track(clip.trackId)?.kind
         SectionLabel(clip.name)
         Text("Starts ${formatTime(clip.startUs, true)} · ${formatTime(clip.durationUs, true)} long", color = Mist, fontSize = 12.sp)
+        tabs()
         if (kind == TrackKind.TEXT) {
             var text by remember(clip.id) { mutableStateOf(clip.text.orEmpty()) }
             OutlinedTextField(text, { text = it; editor.setText(clip.id, it) }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth())
             extra(clip)
         } else {
-            Text("Speed", fontSize = 13.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0.5, 1.0, 2.0, 3.0).forEach { s ->
-                    FilterChip(selected = clip.speed == s, onClick = { editor.setSpeed(clip.id, s) }, label = { Text("${s}×".replace(".0×", "×")) },
-                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop))
-                }
-            }
-            Text("Volume ${(clip.volume * 100).toInt()}%", fontSize = 13.sp)
-            var vol by remember(clip.id) { mutableFloatStateOf(clip.volume.toFloat()) }
-            Slider(vol, { vol = it }, valueRange = 0f..2f, onValueChangeFinished = { editor.setVolume(clip.id, vol.toDouble()) },
-                colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember))
+            if (basics) SpeedAndVolume(clip, editor)
             extra(clip)
         }
     }
+}
+
+@Composable
+private fun SpeedAndVolume(clip: Clip, editor: com.editforge.core.model.Editor) {
+    Text("Speed", fontSize = 13.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(0.5, 1.0, 2.0, 3.0).forEach { s ->
+            FilterChip(selected = clip.speed == s, onClick = { editor.setSpeed(clip.id, s) }, label = { Text("${s}×".replace(".0×", "×")) },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop))
+        }
+    }
+    Text("Volume ${(clip.volume * 100).toInt()}%", fontSize = 13.sp)
+    var vol by remember(clip.id) { mutableFloatStateOf(clip.volume.toFloat()) }
+    Slider(vol, { vol = it }, valueRange = 0f..2f, onValueChangeFinished = { editor.setVolume(clip.id, vol.toDouble()) },
+        colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember))
 }

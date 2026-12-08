@@ -212,13 +212,17 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     private fun look(p: Project, clip: Clip, m: Media, outW: Int, outH: Int): List<Effect> {
         val fx = mutableListOf<Effect>()
         clip.chroma?.let { fx += ChromaKeyEffect(it) }
-        if (clip.opacityAnimated || clip.opacity < 0.999) fx += OpacityEffect(clip)
         val cam = clip.camera?.takeIf { m.kind == MediaKind.VIDEO && m.width > 0 && m.height > 0 }
+        // The look runs on the picture itself (Windows: at its fitted/placed size); for camera clips on
+        // the framed result, as on Windows, so a zoomed-in camera doesn't magnify blur or grain.
+        if (cam == null) fx += lookEffects(clip.look)
+        if (clip.opacityAnimated || clip.opacity < 0.999) fx += OpacityEffect(clip)
         fx += when {
             cam != null -> CameraEffect(clip, cam, m, outW, outH)
             clip.placed -> CornerPinEffect(p, clip, outW, outH)
             else -> Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT)
         }
+        if (cam != null) fx += lookEffects(clip.look)
         return fx
     }
 
@@ -340,6 +344,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
                     val m = l.media; val f = m?.let(::fileOf)
                     if (m == null || f == null) null else item(p, l.clip, m, f, start, l.clip.endUs, fps, audio = false, video = listOf(
                         Presentation.createForWidthAndHeight(qw, qh, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP),
+                    ) + colorOnly(l.clip.look) + listOf(
                         GaussianBlur(bg.sigma.toFloat()),
                         Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT),
                     ))

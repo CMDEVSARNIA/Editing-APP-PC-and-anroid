@@ -69,7 +69,8 @@ private val textFonts = HashMap<com.editforge.core.model.TextFont, FontFamily>()
 fun textFont(f: com.editforge.core.model.TextFont): FontFamily = textFonts.getOrPut(f) { FontFamily(Font("fonts/${f.file}")) }
 
 @Composable
-fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String? = null, initialClip: String? = null) {
+fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String? = null, initialClip: String? = null,
+            initialTab: com.editforge.ui.InspectorTab? = null) {
     var open by remember { mutableStateOf(initialProject) }
     val logo = remember { logoPainter() }
     val id = open
@@ -80,7 +81,7 @@ fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String
             onImport = { track, at -> pickFiles().fold(at) { t, f -> t + app.import(id, track, t, f) } },
             onPickImage = { done -> pickFiles().firstOrNull()?.let { done(app.importMedia(id, it).first) } },
             fontFor = ::textFont,
-            engine = app.engine, initialClip = initialClip)
+            engine = app.engine, initialClip = initialClip, initialTab = initialTab)
     }
 }
 

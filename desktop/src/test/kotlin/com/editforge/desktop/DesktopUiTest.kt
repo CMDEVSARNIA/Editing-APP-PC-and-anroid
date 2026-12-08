@@ -379,4 +379,61 @@ class DesktopUiTest {
         }
         dir.deleteRecursively()
     }
+
+    /** A small landscape picture (sky, sun, hills) so filters have something to show on. */
+    private fun scenery(dir: File, name: String): File = File(dir, name).also { f ->
+        ff!!.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "nullsrc=s=1280x720:r=30:d=5,format=gbrp," +
+            "geq=r='if(lt(Y,H*0.62+40*sin(X/170)),if(lt(hypot(X-930,Y-210),70),255,70+150*Y/H),40+40*sin(X/23)*sin(Y/31)+60*(Y/H))':" +
+            "g='if(lt(Y,H*0.62+40*sin(X/170)),if(lt(hypot(X-930,Y-210),70),215,120+100*Y/H),110+50*sin(X/23)*sin(Y/31))':" +
+            "b='if(lt(Y,H*0.62+40*sin(X/170)),if(lt(hypot(X-930,Y-210),70),120,200+40*Y/H),40+20*sin(X/23))'",
+            "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p", f.path))
+    }
+
+    private fun gradedProject(app: DesktopApp, dir: File, canvas: com.editforge.core.model.Canvas): Pair<String, String> {
+        val id = app.workspace.createProject("Lake weekend", canvas)
+        val e = app.workspace.editor(id)
+        app.import(id, e.snapshot().mainTrack!!.id, 0, scenery(dir, "Lake.mp4"))
+        val clip = e.snapshot().mainTrack!!.clips.first().id
+        e.setLook(clip, com.editforge.core.model.Look(com.editforge.core.model.FilterPreset.TEAL_ORANGE, 0.9,
+            com.editforge.core.model.Adjust(contrast = 0.15, vignette = 0.6)).withEffect(com.editforge.core.model.EffectKind.GRAIN, 0.25))
+        return id to clip
+    }
+
+    @Test fun filtersAdjustAndEffectsTabs() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui12").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val (id, clip) = gradedProject(app, dir, com.editforge.core.model.Canvas.Landscape)
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = clip,
+                initialTab = com.editforge.ui.InspectorTab.FILTERS) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Cinematic").assertExists()
+            onNodeWithText("Apply look to all clips on this track").assertExists()
+            shot("desktop-filters", screen())
+            onNodeWithText("Adjust").performClick(); waitForIdle()
+            onNodeWithText("Vignette", substring = true).assertExists()
+            onNodeWithText("Effects").performClick(); waitForIdle()
+            onNodeWithText("RGB split").assertExists()
+            onNodeWithText("Grain  25%").assertExists() // its amount slider, since grain is on
+            // The Edit tab still holds the clip's chroma key, camera and position tools.
+            onNodeWithText("Edit").performClick(); waitForIdle()
+            onNodeWithText("Chroma key", ignoreCase = true).assertExists()
+        }
+        dir.deleteRecursively()
+    }
+
+    @Test fun filtersOnThePhone() = runDesktopComposeUiTest(412, 892) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui13").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val (id, clip) = gradedProject(app, dir, com.editforge.core.model.Canvas.Vertical)
+            app.workspace.editor(id).setBackground(clip, com.editforge.core.model.Background.BLUR)
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = clip,
+                initialTab = com.editforge.ui.InspectorTab.FILTERS) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Cinematic").performScrollTo(); waitForIdle()
+            shot("phone-filters", screen())
+        }
+        dir.deleteRecursively()
+    }
 }

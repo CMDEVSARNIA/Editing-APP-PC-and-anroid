@@ -9,6 +9,8 @@ import com.editforge.core.geometry.UNIT_SQUARE
 import com.editforge.core.model.Clip
 import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.CropRect
+import com.editforge.core.model.EffectKind
+import com.editforge.core.model.Look
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
@@ -105,9 +107,16 @@ class RenderGraph(
                     filters += "[$last][v$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
                 } else {
                     // Chroma key and camera work in source time (t = 0 at the segment's first source frame), before retiming.
+                    // The look runs on the frame at its final size (the canvas for camera clips, the fitted size otherwise).
+                    val fit = fitInside(media.width, media.height).takeIf { !layer.clip.look.isEmpty && cam == null }
                     filters += src + chroma(layer.clip) +
-                        (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) else "") + retime +
-                        (if (cam != null) "" else "scale=$width:$height:force_original_aspect_ratio=decrease,") + "setsar=1[v$i]"
+                        (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) + look(layer.clip, width, height) else "") +
+                        retime +
+                        when {
+                            cam != null -> ""
+                            fit != null -> "scale=${fit.first}:${fit.second}," + look(layer.clip, fit.first, fit.second)
+                            else -> "scale=$width:$height:force_original_aspect_ratio=decrease,"
+                        } + "setsar=1[v$i]"
                     filters += "[$last][v$i]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
                 }
                 last = "o$i"
@@ -209,7 +218,7 @@ class RenderGraph(
             clip.opacityAt(clip.startUs) < 0.999 -> "colorchannelmixer=aa=${f(clip.opacityAt(clip.startUs))},format=yuva420p,"
             else -> ""
         }
-        return "scale=$cw:$ch,format=yuva420p," + retime + "fps=$fps," + alpha +
+        return "scale=$cw:$ch,format=yuva420p," + look(clip, cw, ch, offUs) + retime + "fps=$fps," + alpha +
             "pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
             "perspective=$persp:sense=destination:eval=frame"
     }
@@ -229,7 +238,9 @@ class RenderGraph(
                 ":s=${width}x$height:r=$fps:d=${s(durationUs)}[bg$i]"
             BackgroundKind.BLUR -> {
                 filters += "[${inp.index}:v]split=2[src$i][bs$i]"
-                filters += "[bs$i]" + retime + cover(qw, qh) + ",gblur=sigma=${f(bg.sigma)},scale=$width:$height,setsar=1[bg$i]"
+                // The fill takes the clip's colour grade too (not its effects), so it matches the picture.
+                val grade = inp.clip.look.takeIf { it.hasColor }?.let { ",lut3d=file=${cubeFile(it)}:interp=trilinear" } ?: ""
+                filters += "[bs$i]" + retime + cover(qw, qh) + grade + ",gblur=sigma=${f(bg.sigma)},scale=$width:$height,setsar=1[bg$i]"
                 return "bg$i" to true
             }
             BackgroundKind.IMAGE -> {
@@ -241,6 +252,60 @@ class RenderGraph(
             }
         }
         return "bg$i" to false
+    }
+
+    /** The canvas-fitting size of a [w]×[h] picture (even, as large as fits), or null if the size is unknown. */
+    private fun fitInside(w: Int, h: Int): Pair<Int, Int>? {
+        if (w <= 0 || h <= 0) return null
+        val k = minOf(width.toDouble() / w, height.toDouble() / h)
+        return evenAtLeast2(w * k).coerceAtMost(width) to evenAtLeast2(h * k).coerceAtMost(height)
+    }
+
+    /**
+     * A clip's [Look] on a [w]×[h] frame, as filters ending in "," ("" when there is none), in the
+     * order the Android renderer uses: mirror, pixelate, blur, colour LUT, sharpen, RGB split,
+     * vignette, grain. Every step keeps the alpha channel, so keyed and see-through layers stay so.
+     */
+    private fun look(c: Clip, w: Int, h: Int, part: Long = 0): String {
+        val lk = c.look
+        if (lk.isEmpty) return ""
+        val tag = "lk" + Integer.toHexString(c.id.hashCode()) + "x" + part
+        val sb = StringBuilder()
+        if (lk.effect(EffectKind.MIRROR) != null) sb.append("split[${tag}a][${tag}b];[${tag}b]crop=iw/2:ih:0:0,hflip[${tag}c];" +
+            "[${tag}a]crop=iw/2:ih:0:0[${tag}d];[${tag}d][${tag}c]hstack,")
+        lk.effect(EffectKind.PIXELATE)?.takeIf { it.amount > 0 }?.let { val b = Look.pixelBlock(it.amount, h); sb.append("pixelize=w=$b:h=$b:m=avg,") }
+        lk.effect(EffectKind.BLUR)?.takeIf { it.amount > 0 }?.let { sb.append("gblur=sigma=${f(Look.blurSigma(it.amount, h))},") }
+        if (lk.hasColor) sb.append("lut3d=file=${cubeFile(lk)}:interp=trilinear,")
+        Look.sharpenKernel(lk.adjust.sharpen).takeIf { it[4] != 64 }?.joinToString(" ")?.let { m ->
+            sb.append("convolution=0m='$m':1m='$m':2m='$m':0rdiv=1/64:1rdiv=1/64:2rdiv=1/64,")
+        }
+        lk.effect(EffectKind.RGB_SPLIT)?.takeIf { it.amount > 0 }?.let { val d = Look.rgbShift(it.amount, w); sb.append("rgbashift=rh=-$d:bh=$d:edge=smear,") }
+        if (lk.adjust.vignette > 0) {
+            // A one-frame brightness mask (cos⁴ falloff, see Look.vignetteFactor), multiplied in; blend repeats it.
+            val a = f(Look.vignetteAngle(lk.adjust.vignette))
+            sb.append("format=gbrap[${tag}v];color=c=white:s=${w}x$h:r=$fps:d=${f(1.0 / fps)},format=gray," +
+                "geq=lum='255*pow(cos(min($a*hypot(X-W/2,Y-H/2)/hypot(W/2,H/2),PI/2)),4)',format=gbrap[${tag}m];" +
+                "[${tag}v][${tag}m]blend=all_mode=multiply,")
+        }
+        lk.effect(EffectKind.GRAIN)?.takeIf { it.amount > 0 }?.let { sb.append("format=yuva420p,noise=c0s=${Look.grainStrength(it.amount)}:c0f=t+u,") }
+        return sb.toString()
+    }
+
+    /** The look's colour grade as a .cube file in the work folder (red fastest, as the format wants). */
+    private fun cubeFile(lk: Look): String {
+        val n = Look.LUT_SIZE
+        val cube = lk.cube(n)
+        val name = "look-" + Integer.toHexString(cube.contentHashCode()) + ".cube"
+        val file = File(workDir, name)
+        if (!file.isFile) {
+            val sb = StringBuilder(n * n * n * 28).append("LUT_3D_SIZE ").append(n).append('\n')
+            for (b in 0 until n) for (g in 0 until n) for (r in 0 until n) {
+                val k = ((r * n + g) * n + b) * 3
+                sb.append(String.format(Locale.US, "%.5f %.5f %.5f\n", cube[k], cube[k + 1], cube[k + 2]))
+            }
+            file.writeText(sb.toString())
+        }
+        return name
     }
 
     private fun evenAtLeast2(v: Double) = ((v / 2).roundToInt() * 2).coerceAtLeast(2)

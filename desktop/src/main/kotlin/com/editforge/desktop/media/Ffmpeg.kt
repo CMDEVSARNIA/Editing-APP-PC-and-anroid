@@ -37,17 +37,23 @@ class Ffmpeg(val ffmpeg: File, val ffprobe: File) {
             .redirectError(stderrTo?.let { ProcessBuilder.Redirect.to(it) } ?: ProcessBuilder.Redirect.DISCARD)
             .start()
 
-    /** Duration (µs), width, height of a media file. */
+    /** Duration (µs), width, height of a media file. Width and height are as shown (phone videos stored sideways are turned). */
     fun probe(file: File): Probe {
-        val out = String(run(ffprobe, listOf("-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
+        val out = String(run(ffprobe, listOf("-v", "error", "-show_entries",
+            "format=duration:stream=codec_type,width,height:stream_side_data=rotation:stream_tags=rotate",
             "-of", "default=nw=1", file.path), 30))
         val kv = out.lines().mapNotNull { l -> l.split('=', limit = 2).takeIf { it.size == 2 }?.let { it[0] to it[1] } }
         val types = kv.filter { it.first == "codec_type" }.map { it.second }
         audioCache[file.path] = "audio" in types
+        val w = kv.firstOrNull { it.first == "width" }?.second?.toIntOrNull() ?: 0
+        val h = kv.firstOrNull { it.first == "height" }?.second?.toIntOrNull() ?: 0
+        // FFmpeg turns such frames upright when decoding, so the sizes must be swapped to match.
+        val rotation = kv.firstOrNull { it.first == "rotation" || it.first == "TAG:rotate" }?.second?.toDoubleOrNull()?.toInt() ?: 0
+        val sideways = Math.floorMod(rotation, 180) == 90
         return Probe(
             durationUs = ((kv.firstOrNull { it.first == "duration" }?.second?.toDoubleOrNull() ?: 0.0) * 1_000_000).toLong(),
-            width = kv.firstOrNull { it.first == "width" }?.second?.toIntOrNull() ?: 0,
-            height = kv.firstOrNull { it.first == "height" }?.second?.toIntOrNull() ?: 0,
+            width = if (sideways) h else w,
+            height = if (sideways) w else h,
             hasAudio = "audio" in types,
             hasVideo = "video" in types,
         )
