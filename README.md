@@ -9,7 +9,8 @@ and your phone, and an edit on either one shows up on the other right away.
 Part of the Forge family with ClipForge and CarForge: same dark, ember-and-coral look and the same
 Kotlin toolchain.
 
-> **Status: 0.3.** Phase 1 core plus chroma key and camera tracking. Live phone↔PC sync, real video preview, H.264 export and media
+> **Status: 0.4.** Phase 1 core plus chroma key, camera tracking, and After Effects–style surface
+> tracking with layers pinned to it. Live phone↔PC sync, real video preview, H.264 export and media
 > transfer between devices work. Windows is tested end to end against real FFmpeg; the **Android
 > preview and export compile but have not yet run on a real phone** (see [Not yet](#not-yet-be-aware)).
 > Effects, transitions, captions and AI are later phases. See [Roadmap](#roadmap).
@@ -20,6 +21,7 @@ Kotlin toolchain.
 |---|---|
 | ![Windows editor](design/screens/desktop-editor.png) | <img src="design/screens/phone-editor.png" width="300"> |
 | ![Green screen over a camera-tracked clip](design/screens/desktop-chroma.png) | <img src="design/screens/phone-tracking.png" width="300"> |
+| ![A clip pinned to a tracked surface, with a label following it](design/screens/desktop-surface.png) | |
 
 Screenshots are rendered by the real app code in `desktop/src/test` (the phone shot is the shared
 UI at phone size, the same composables the APK runs).
@@ -55,6 +57,22 @@ UI at phone size, the same composables the APK runs).
   without tracking again. The tracker is shared code, so both apps get the same path. It reads frames
   from the playhead forwards and backwards and smooths the camera so it doesn't jitter. It is
   template matching, not AI, so it can lose fast-turning subjects or anything that leaves the frame.
+- **Position, scale, rotation:** every overlay, picture and text clip can be moved, scaled and rotated
+  (Position section of the inspector). Not keyframed yet: one placement for the whole clip.
+- **Surface tracking (like a corner-pin track in After Effects or Mocha):** select the footage,
+  **Track a surface**, drag a rectangle over a flat thing (screen, sign, wall, table), drag its corners
+  onto the thing's corners, **Track**. EditForge follows that surface through the whole clip,
+  including perspective changes. Features inside the surface are followed with Lucas–Kanade optical
+  flow and a RANSAC homography, and every frame is re-matched against the frame you drew on, so it
+  does not slowly drift away (measured: under 3 px at the tracker's 320 px working size on test
+  footage, where frame-to-frame chaining alone drifted 195 px in 4 s). A clip can hold several
+  surfaces, shown in teal on the preview.
+- **Parenting (Attach to surface):** any overlay or text clip can be attached to a tracked surface.
+  **Pin to surface** corner-pins it onto the surface (screen replacement, a keyed green-screen clip
+  stuck to a wall, a logo on a moving sign), and the Position sliders then move it within the surface.
+  **Follow motion** keeps the layer's own shape and moves, scales and turns it with the surface, which
+  is what you want for labels and callouts. Windows renders this with FFmpeg `perspective`; Android with
+  a Media3 matrix per frame. Text is a real layer on both, so it can be pinned too.
 - **Export:** MP4 (H.264 + AAC) at the project's size and frame rate, with a progress bar and cancel.
   Windows picks a hardware encoder when it can (NVENC, Quick Sync, AMF, Media Foundation) and saves to
   `Videos\EditForge`. Android exports with Media3 `Transformer` to `Movies/EditForge`. Preview and
@@ -66,13 +84,17 @@ UI at phone size, the same composables the APK runs).
 - **Android preview/export have only been compiled and linted, not run.** This build machine has no
   Android emulator. `CompositionPlayer` is still marked experimental in Media3 1.11, so expect fixes
   after the first run on a phone.
-- **Overlays can't be moved or resized yet.** An overlay clip is fitted and centred, so a 16:9
-  green-screen clip in a 9:16 project is a band across the middle. Position/scale/rotation
-  (keyframable) is the next editing feature.
-- **Android chroma key and camera tracking are untested on a device**, like the rest of the phone's
+- **This is planar tracking, not a 3D camera solve.** After Effects' 3D Camera Tracker reconstructs
+  the camera and lets you place things anywhere in a 3D scene; EditForge tracks flat surfaces. For
+  text and green-screen clips stuck to walls, screens and signs that covers most real uses. Things
+  floating in mid-air with parallax do not work.
+- **No keyframes yet** for position/scale/rotation, and no manual fixing of a track that slipped
+  (re-track from a better frame instead). Surfaces that leave the frame, get covered, or have no
+  texture (a plain white wall) will lose the track.
+- Text is laid out in a box 90% of the canvas wide, so very long lines are cut at the edges.
+- **Android chroma key, camera tracking, surface tracking and pinned layers are untested on a device**, like the rest of the phone's
   preview/export. Tracking on the phone reads frames through MediaMetadataRetriever, which is
   noticeably slower than the PC (estimate: 1–2 minutes for a minute of video).
-- In the phone preview, text is drawn by the UI; it is burned in on export.
 - **No proxies yet:** phones download every file of every project, full size.
 - No effects, transitions, filters, captions or AI yet (Phases 2–3).
 - Sync is LAN-only and **the connection is not encrypted** (the pairing code keeps strangers out, but
@@ -129,7 +151,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking. Next: clip transform (position/scale/rotate) with keyframes, filters, LUTs, color tools, masks, blend modes, transitions, text styles/animations, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow). Next: keyframes, filters, LUTs, color tools, masks, blend modes, transitions, text styles/animations, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |

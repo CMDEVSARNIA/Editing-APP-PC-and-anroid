@@ -48,6 +48,12 @@ import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
 import com.editforge.core.tracking.CameraTracking
+import com.editforge.core.tracking.PlaneTracking
+import com.editforge.core.geometry.Pt
+import com.editforge.core.model.AttachMode
+import com.editforge.core.model.LayerGeometry
+import com.editforge.core.model.Transform
+import kotlin.math.abs
 import com.editforge.core.tracking.NormBox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,19 +61,46 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** What a tap or drag on the preview does. */
-enum class PreviewMode { Normal, PickColor, SelectSubject }
+enum class PreviewMode { Normal, PickColor, SelectSubject, SelectSurface }
 
 /** Editor-wide state for the chroma key picker and camera tracking (one tracking job at a time). */
 class EffectsState(private val scope: CoroutineScope) {
     var mode by mutableStateOf(PreviewMode.Normal)
     /** The subject box being drawn, in canvas coordinates (0–1): left, top, right, bottom. */
     var box by mutableStateOf<List<Float>?>(null)
+    /** The surface being drawn: 8 numbers, TL TR BR BL corners in canvas coordinates (0–1). */
+    var quad by mutableStateOf<List<Float>?>(null)
     var progress by mutableStateOf<Float?>(null)
+    /** What the running job is ("camera" or "surface"). */
+    var job by mutableStateOf<String?>(null)
     var trackingClip by mutableStateOf<String?>(null)
     var message by mutableStateOf<String?>(null)
     @Volatile private var cancelled = false
 
-    fun reset() { mode = PreviewMode.Normal; box = null }
+    fun reset() { mode = PreviewMode.Normal; box = null; quad = null }
+
+    /** Tracks the drawn surface through [clip] and saves it as a tracker other layers can attach to. */
+    fun startSurfaceTracking(project: Project, clip: Clip, media: Media, playhead: Long, engine: MediaEngine, editor: Editor) {
+        val q = quad ?: return
+        val t = playhead.coerceIn(clip.startUs, clip.endUs - 1)
+        val src = (0 until 4).map { i ->
+            val (x, y) = RenderPlan.canvasToSource(clip, media, project.canvas, q[i * 2].toDouble(), q[i * 2 + 1].toDouble(), t)
+                ?: run { message = "Keep the corners inside the picture."; return }
+            Pt(x, y)
+        }
+        reset()
+        cancelled = false
+        progress = 0f; trackingClip = clip.id; job = "surface"; message = null
+        val anchor = RenderPlan.sourceTimeUs(clip, t)
+        scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                runCatching { PlaneTracking.run(engine.frames, clip, media, anchor, src, { progress = it }, { cancelled }) }
+            }
+            progress = null; trackingClip = null; job = null
+            result.onSuccess { s -> if (!s.isNullOrEmpty()) editor.addTracker(clip.id, anchor, s) else if (!cancelled) message = "Couldn't read this clip." }
+                .onFailure { message = "Tracking failed: ${it.message}" }
+        }
+    }
 
     fun pickAt(u: Float, v: Float, project: Project, clip: Clip, media: Media, playhead: Long, engine: MediaEngine, editor: Editor) {
         val t = playhead.coerceIn(clip.startUs, clip.endUs - 1)
@@ -94,6 +127,7 @@ class EffectsState(private val scope: CoroutineScope) {
         cancelled = false
         progress = 0f
         trackingClip = clip.id
+        job = "camera"
         message = null
         scope.launch {
             val result = withContext(Dispatchers.Default) {
@@ -103,6 +137,7 @@ class EffectsState(private val scope: CoroutineScope) {
             }
             progress = null
             trackingClip = null
+            job = null
             result.onSuccess { track -> if (track != null && track.samples.isNotEmpty()) editor.setCamera(clip.id, track) else if (!cancelled) message = "Couldn't read this clip." }
                 .onFailure { message = "Tracking failed: ${it.message}" }
         }
@@ -116,8 +151,60 @@ class EffectsState(private val scope: CoroutineScope) {
 fun BoxScope.EffectsOverlay(state: EffectsState, project: Project, clip: Clip?, playhead: Long, engine: MediaEngine?, editor: Editor) {
     val media = clip?.mediaId?.let { id -> project.media.firstOrNull { it.id == id } }
     if (engine == null || clip == null || media == null) return
+    // The selected clip's tracked surfaces, where they are right now.
+    val surfaces = if (state.mode == PreviewMode.Normal && playhead in clip) project.trackers.filter { it.clipId == clip.id } else emptyList()
+    if (surfaces.isNotEmpty()) Canvas(Modifier.fillMaxSize()) {
+        val sx = size.width / project.canvas.width; val sy = size.height / project.canvas.height
+        for (tr in surfaces) {
+            val q = LayerGeometry.trackerQuad(project, tr, playhead, project.canvas.width, project.canvas.height) ?: continue
+            val path = androidx.compose.ui.graphics.Path().apply {
+                moveTo((q[0].x * sx).toFloat(), (q[0].y * sy).toFloat())
+                for (k in 1..3) lineTo((q[k].x * sx).toFloat(), (q[k].y * sy).toFloat())
+                close()
+            }
+            drawPath(path, Teal, style = Stroke(width = 2.dp.toPx()))
+        }
+    }
     when (state.mode) {
         PreviewMode.Normal -> Unit
+        PreviewMode.SelectSurface -> {
+            var dragging by remember { mutableStateOf(-1) }
+            var start by remember { mutableStateOf(Offset.Zero) }
+            Canvas(Modifier.fillMaxSize().pointerInput(clip.id) {
+                detectDragGestures(
+                    onDragStart = { pos ->
+                        val q = state.quad
+                        val w = size.width.toFloat(); val h = size.height.toFloat()
+                        // Near a corner: move that corner. Elsewhere: draw a new rectangle.
+                        dragging = q?.let { (0 until 4).firstOrNull { k -> abs(q[k * 2] * w - pos.x) < 28.dp.toPx() && abs(q[k * 2 + 1] * h - pos.y) < 28.dp.toPx() } } ?: -1
+                        start = pos
+                        if (dragging < 0) state.quad = null
+                    },
+                    onDrag = { change, _ ->
+                        val w = size.width.toFloat(); val h = size.height.toFloat()
+                        val e = change.position
+                        val k = dragging
+                        val q = state.quad
+                        if (k >= 0 && q != null) {
+                            state.quad = q.toMutableList().also { it[k * 2] = (e.x / w).coerceIn(0f, 1f); it[k * 2 + 1] = (e.y / h).coerceIn(0f, 1f) }
+                        } else {
+                            val l = (minOf(start.x, e.x) / w).coerceIn(0f, 1f); val r = (maxOf(start.x, e.x) / w).coerceIn(0f, 1f)
+                            val t = (minOf(start.y, e.y) / h).coerceIn(0f, 1f); val b = (maxOf(start.y, e.y) / h).coerceIn(0f, 1f)
+                            state.quad = listOf(l, t, r, t, r, b, l, b)
+                        }
+                    },
+                )
+            }) {
+                val q = state.quad ?: return@Canvas
+                val pts = (0 until 4).map { Offset(q[it * 2] * size.width, q[it * 2 + 1] * size.height) }
+                drawRect(Color.Black.copy(alpha = 0.25f))
+                val path = androidx.compose.ui.graphics.Path().apply { moveTo(pts[0].x, pts[0].y); pts.drop(1).forEach { lineTo(it.x, it.y) }; close() }
+                drawPath(path, Teal.copy(alpha = 0.18f))
+                drawPath(path, Teal, style = Stroke(width = 2.dp.toPx()))
+                pts.forEach { drawCircle(Snow, 7.dp.toPx(), it); drawCircle(Teal, 5.dp.toPx(), it) }
+            }
+            if (state.quad == null) Hint("Drag a box over a flat surface (wall, sign, screen), then drag its corners onto the surface's corners")
+        }
         PreviewMode.PickColor -> {
             Box(Modifier.fillMaxSize().pointerInput(clip.id) {
                 detectTapGestures { p -> state.pickAt(p.x / size.width, p.y / size.height, project, clip, media, playhead, engine, editor) }
@@ -162,9 +249,92 @@ private val chipColors @Composable get() = FilterChipDefaults.filterChipColors(s
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun EffectsInspector(state: EffectsState, project: Project, clip: Clip, playhead: Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
-    val media = clip.mediaId?.let { id -> project.media.firstOrNull { it.id == id } } ?: return
-    if (media.kind == MediaKind.AUDIO) return
     state.message?.let { Text(it, color = EmberTop, fontSize = 12.sp) }
+    val media = clip.mediaId?.let { id -> project.media.firstOrNull { it.id == id } }
+    if (media?.kind == MediaKind.AUDIO) return
+    if (media != null) {
+        MediaEffects(state, project, clip, media, playhead, engine, editor, onSeek)
+        SurfaceSection(state, project, clip, media, playhead, engine, editor, onSeek)
+    }
+    if (clip.camera == null && (media != null || !clip.text.isNullOrBlank())) PlacementSection(project, clip, editor)
+}
+
+/** Track a surface in this clip's footage, and list the surfaces already tracked. */
+@Composable
+private fun SurfaceSection(state: EffectsState, project: Project, clip: Clip, media: Media, playhead: Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
+    if (media.kind != MediaKind.VIDEO || clip.placed) return
+    SectionLabel("Surface tracking")
+    val mine = project.trackers.filter { it.clipId == clip.id }
+    val busy = state.trackingClip
+    when {
+        busy == clip.id && state.job == "surface" -> {
+            val p = state.progress ?: 0f
+            LinearProgressIndicator(progress = { p }, color = Teal, trackColor = NightCard,
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)))
+            Text(if (p < 0.5f) "Reading frames… ${(p * 200).toInt()}%" else "Tracking the surface… ${((p - 0.5f) * 200).toInt()}%",
+                color = Mist, fontSize = 12.sp)
+            QuietButton("Cancel", { state.cancelTracking() })
+        }
+        state.mode == PreviewMode.SelectSurface -> {
+            Text("Box a flat surface, drag the corners onto it, then track. Text and overlays can then be pinned to it.",
+                color = Mist, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                EmberButton("Track", onClick = { if (engine != null) state.startSurfaceTracking(project, clip, media, playhead, engine, editor) },
+                    enabled = state.quad != null && busy == null)
+                QuietButton("Cancel", { state.reset() })
+            }
+        }
+        else -> {
+            if (mine.isEmpty()) Text("Follow a wall, sign or screen through the shot so text and green-screen layers stick to it.",
+                color = Mist, fontSize = 12.sp)
+            QuietButton("Track a surface", {
+                if (playhead !in clip) onSeek(clip.startUs)
+                state.reset(); state.mode = PreviewMode.SelectSurface
+            }, enabled = engine != null && busy == null)
+        }
+    }
+    mine.forEach { tr ->
+        val users = project.tracks.flatMap { it.clips }.count { it.attach?.trackerId == tr.id }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(Teal))
+            Text("${tr.name} · ${if (users == 1) "1 layer" else "$users layers"} attached", fontSize = 13.sp, modifier = Modifier.weight(1f))
+            androidx.compose.material3.TextButton(onClick = { editor.deleteTracker(tr.id) }) { Text("Remove", color = Mist, fontSize = 12.sp) }
+        }
+    }
+}
+
+/** Position / scale / rotation, and parenting to a tracked surface. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun PlacementSection(project: Project, clip: Clip, editor: Editor) {
+    SectionLabel("Position")
+    val t = clip.transform
+    val pinned = clip.attach?.let { it.mode == AttachMode.PIN && project.tracker(it.trackerId) != null } == true
+    KeySlider(if (pinned) "Across the surface" else "Left / right", t.dx, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { editor.setTransform(clip.id, t.copy(dx = it)) }
+    KeySlider(if (pinned) "Up / down the surface" else "Up / down", t.dy, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { editor.setTransform(clip.id, t.copy(dy = it)) }
+    KeySlider("Scale", t.scale, 0.1..3.0, format = { "${(it * 100).toInt()}%" }) { editor.setTransform(clip.id, t.copy(scale = it)) }
+    KeySlider("Rotation", t.rotation, -180.0..180.0, format = { "${it.toInt()}°" }) { editor.setTransform(clip.id, t.copy(rotation = it)) }
+    if (t != Transform.NONE) QuietButton("Reset position", { editor.setTransform(clip.id, Transform.NONE) })
+
+    val options = project.trackers.filter { it.clipId != clip.id }
+    if (options.isEmpty()) return
+    SectionLabel("Attach to surface")
+    val a = clip.attach
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(a == null, { editor.attach(clip.id, null) }, label = { Text("None") }, colors = chipColors)
+        options.forEach { tr ->
+            FilterChip(a?.trackerId == tr.id, { editor.attach(clip.id, tr.id, a?.mode ?: AttachMode.PIN) }, label = { Text(tr.name) }, colors = chipColors)
+        }
+    }
+    if (a != null && project.tracker(a.trackerId) != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(a.mode == AttachMode.PIN, { editor.attach(clip.id, a.trackerId, AttachMode.PIN) }, label = { Text("Pin to surface") }, colors = chipColors)
+        FilterChip(a.mode == AttachMode.FOLLOW, { editor.attach(clip.id, a.trackerId, AttachMode.FOLLOW) }, label = { Text("Follow motion") }, colors = chipColors)
+    }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun MediaEffects(state: EffectsState, project: Project, clip: Clip, media: Media, playhead: Long, engine: MediaEngine?, editor: Editor, onSeek: (Long) -> Unit) {
 
     // ---- Chroma key
     SectionLabel("Chroma key")
@@ -191,12 +361,12 @@ fun EffectsInspector(state: EffectsState, project: Project, clip: Clip, playhead
     }
 
     // ---- Camera tracking
-    if (media.kind != MediaKind.VIDEO) return
+    if (media.kind != MediaKind.VIDEO || clip.placed) return
     SectionLabel("Camera tracking")
     val cam = clip.camera
     val busy = state.trackingClip
     when {
-        busy == clip.id -> {
+        busy == clip.id && state.job == "camera" -> {
             val p = state.progress ?: 0f
             LinearProgressIndicator(progress = { p }, color = Ember, trackColor = NightCard,
                 modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)))

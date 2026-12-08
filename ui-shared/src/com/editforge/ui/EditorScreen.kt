@@ -318,6 +318,7 @@ private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.
         if (kind == TrackKind.TEXT) {
             var text by remember(clip.id) { mutableStateOf(clip.text.orEmpty()) }
             OutlinedTextField(text, { text = it; editor.setText(clip.id, it) }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth())
+            extra(clip)
         } else {
             Text("Speed", fontSize = 13.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

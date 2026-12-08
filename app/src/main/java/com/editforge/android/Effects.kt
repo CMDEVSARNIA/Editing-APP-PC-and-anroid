@@ -15,6 +15,8 @@ import androidx.media3.effect.MatrixTransformation
 import com.editforge.core.model.CameraTrack
 import com.editforge.core.model.ChromaKey
 import com.editforge.core.model.Clip
+import com.editforge.core.model.LayerGeometry
+import com.editforge.core.model.Project
 import com.editforge.core.model.Media
 import com.editforge.core.model.RenderPlan
 
@@ -123,5 +125,30 @@ class CameraEffect(
         val cx = ((r.x + r.w / 2) * 2 - 1).toFloat()
         val cy = (1 - (r.y + r.h / 2) * 2).toFloat()
         return Matrix().apply { setTranslate(-cx, -cy); postScale((1 / r.w).toFloat(), (1 / r.h).toFloat()) }
+    }
+}
+
+/**
+ * Places a layer by its four corners ([LayerGeometry.corners]): moved, scaled, rotated, pinned to a
+ * tracked surface or following one. The whole input frame is mapped onto those corners with a
+ * perspective matrix; the output is the canvas, transparent around the layer.
+ */
+@UnstableApi
+class CornerPinEffect(
+    private val project: Project, private val clip: Clip,
+    private val outW: Int, private val outH: Int,
+) : MatrixTransformation {
+    override fun configure(inputWidth: Int, inputHeight: Int) = Size(outW, outH)
+
+    override fun getMatrix(presentationTimeUs: Long): Matrix {
+        val t = presentationTimeUs.coerceIn(clip.startUs, clip.endUs - 1)
+        val c = LayerGeometry.corners(project, clip, t, outW, outH) ?: return Matrix()
+        // Normalized-device coordinates: x right, y up; the input frame spans −1..1.
+        val src = floatArrayOf(-1f, 1f, 1f, 1f, 1f, -1f, -1f, -1f)
+        val dst = FloatArray(8) { i ->
+            val p = c[i / 2]
+            if (i % 2 == 0) (p.x / outW * 2 - 1).toFloat() else (1 - p.y / outH * 2).toFloat()
+        }
+        return Matrix().apply { setPolyToPoly(src, 0, dst, 0, 4) }
     }
 }

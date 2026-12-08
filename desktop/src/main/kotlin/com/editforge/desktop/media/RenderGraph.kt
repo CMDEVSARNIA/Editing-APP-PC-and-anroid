@@ -1,7 +1,11 @@
 package com.editforge.desktop.media
 
 import com.editforge.core.model.CameraTrack
+import com.editforge.core.geometry.Homography
+import com.editforge.core.geometry.Pt
+import com.editforge.core.geometry.UNIT_SQUARE
 import com.editforge.core.model.Clip
+import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.CropRect
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
@@ -9,6 +13,8 @@ import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
 import java.io.File
 import java.util.Locale
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Turns a project (or a stretch of it) into one ffmpeg command. Export and preview both use this,
@@ -23,6 +29,8 @@ import java.util.Locale
  */
 class RenderGraph(
     private val project: Project,
+    /** How this ffmpeg takes a filter graph from a file (`-/filter_complex` from 7.0, `-filter_complex_script` before). */
+    private val scriptArgs: (String) -> List<String>,
     private val fileOf: (Media) -> File?,
     private val hasAudio: (File) -> Boolean,
     private val fromUs: Long,
@@ -77,23 +85,41 @@ class RenderGraph(
                 val speed = if (media.kind == MediaKind.IMAGE) 1.0 else layer.clip.speed
                 val srcStart = RenderPlan.sourceTimeUs(layer.clip, inp.offUs + fromUs)
                 val cam = layer.clip.camera?.takeIf { media.kind == MediaKind.VIDEO && media.width > 0 && media.height > 0 }
-                // Chroma key and camera work in source time (t = 0 at the segment's first source frame), before retiming.
-                filters += "[${inp.index}:v]" + chroma(layer.clip) +
-                    (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) else "") +
-                    "setpts=(PTS-STARTPTS)/${f(speed)}+${f(off)}/TB," +
-                    (if (cam != null) "" else "scale=$width:$height:force_original_aspect_ratio=decrease,") + "setsar=1[v$i]"
                 val end = (inp.offUs + inp.lenUs) / 1_000_000.0
-                filters += "[$last][v$i]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
+                val retime = "setpts=(PTS-STARTPTS)/${f(speed)}+${f(off)}/TB,"
+                if (layer.clip.placed) {
+                    val rect = LayerGeometry.baseRect(project, layer.clip, width, height) ?: return@forEachIndexed
+                    filters += "[${inp.index}:v]" + chroma(layer.clip) + placed(layer.clip, rect, inp.offUs, inp.lenUs, retime) + "[v$i]"
+                    filters += "[$last][v$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
+                } else {
+                    // Chroma key and camera work in source time (t = 0 at the segment's first source frame), before retiming.
+                    filters += "[${inp.index}:v]" + chroma(layer.clip) +
+                        (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) else "") + retime +
+                        (if (cam != null) "" else "scale=$width:$height:force_original_aspect_ratio=decrease,") + "setsar=1[v$i]"
+                    filters += "[$last][v$i]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
+                }
                 last = "o$i"
             }
             RenderPlan.textClips(project).filter { overlaps(it) }.forEachIndexed { i, clip ->
-                val txt = File(workDir, "text$i.txt").apply { writeText(clip.text.orEmpty()) }
-                val a = (maxOf(clip.startUs, fromUs) - fromUs) / 1_000_000.0
-                val b = (minOf(clip.endUs, toUs) - fromUs) / 1_000_000.0
-                val size = (height * 0.045).toInt().coerceAtLeast(10)
-                filters += "[$last]drawtext=fontfile=${fontFile.name}:textfile=${txt.name}:fontsize=$size:fontcolor=white:" +
-                    "borderw=${(size / 10).coerceAtLeast(1)}:bordercolor=black@0.55:line_spacing=${size / 5}:" +
-                    "x=(w-text_w)/2:y=h*0.72-text_h/2:enable='between(t,${f(a)},${f(b)})'[t$i]"
+                val text = clip.text.orEmpty()
+                val txt = File(workDir, "text-${Integer.toHexString(text.hashCode())}-${text.length}.txt").apply { if (!isFile) writeText(text) }
+                val segStart = maxOf(clip.startUs, fromUs); val segEnd = minOf(clip.endUs, toUs)
+                val a = (segStart - fromUs) / 1_000_000.0
+                val b = (segEnd - fromUs) / 1_000_000.0
+                val size = LayerGeometry.fontPx(height)
+                val draw = "drawtext=fontfile=${fontFile.name}:textfile=${txt.name}:fontsize=$size:fontcolor=white:" +
+                    "borderw=${(size / 10).coerceAtLeast(1)}:bordercolor=black@0.55:line_spacing=${size / 5}:"
+                if (clip.placed) {
+                    // Text as its own transparent layer, so it can be moved, pinned or attached like footage.
+                    val (bw, bh) = LayerGeometry.textBoxSize(text, width, height)
+                    val rect = LayerGeometry.baseRect(project, clip, width, height) ?: return@forEachIndexed
+                    filters += "color=c=black@0:s=${bw}x$bh:r=$fps:d=${s(segEnd - segStart)},format=yuva420p," +
+                        draw + "x=(w-text_w)/2:y=(h-text_h)/2," +
+                        placed(clip, rect, segStart - fromUs, segEnd - segStart, "setpts=PTS-STARTPTS+${f(a)}/TB,") + "[tl$i]"
+                    filters += "[$last][tl$i]overlay=0:0:eof_action=pass:enable='between(t,${f(a)},${f(b)})'[t$i]"
+                } else {
+                    filters += "[$last]" + draw + "x=(w-text_w)/2:y=h*0.72-text_h/2:enable='between(t,${f(a)},${f(b)})'[t$i]"
+                }
                 last = "t$i"
             }
             filters += "[$last]null[vout]"
@@ -114,8 +140,36 @@ class RenderGraph(
             filters += if (labels.isEmpty()) "anullsrc=r=48000:cl=stereo,atrim=0:${s(durationUs)}[aout]"
             else labels.joinToString("") + "amix=inputs=${labels.size}:normalize=0:duration=longest,apad,atrim=0:${s(durationUs)}[aout]"
         }
-        return inputs + listOf("-filter_complex", filters.joinToString(";"))
+        // The graph goes in a file: tracked layers make it longer than Windows allows on a command line.
+        val graph = filters.joinToString(";\n")
+        val file = File(workDir, "graph-${Integer.toHexString(graph.hashCode())}-${graph.length}.txt").apply { if (!isFile) writeText(graph) }
+        return inputs + scriptArgs(file.name)
     }
+
+    /**
+     * A placed layer (moved, pinned or attached): the picture, with a transparent 2 px border so
+     * edges don't smear, stretched to the canvas and then warped so its corners land on
+     * [LayerGeometry.corners] for every frame. [offUs]/[lenUs] are the layer's place in this render.
+     */
+    private fun placed(clip: Clip, rect: List<Pt>, offUs: Long, lenUs: Long, retime: String): String {
+        val cw = evenAtLeast2(hypot(rect[1].x - rect[0].x, rect[1].y - rect[0].y))
+        val ch = evenAtLeast2(hypot(rect[3].x - rect[0].x, rect[3].y - rect[0].y))
+        val mu = 2.0 / cw; val mv = 2.0 / ch
+        val keys = (0..(lenUs / LAYER_STEP_US).toInt() + 1).map { minOf(it * LAYER_STEP_US, lenUs) }.distinct().map { dt ->
+            val c = LayerGeometry.corners(project, clip, (fromUs + offUs + dt).coerceAtMost(clip.endUs - 1), width, height)!!
+            val hm = Homography.fromQuads(UNIT_SQUARE, c)
+            // Where the padded frame's corners go, in perspective's order: TL, TR, BL, BR.
+            dt to listOf(Pt(-mu, -mv), Pt(1 + mu, -mv), Pt(-mu, 1 + mv), Pt(1 + mu, 1 + mv)).map(hm::apply)
+        }
+        val tVar = "(${f(offUs / 1_000_000.0)}+in/$fps)"
+        fun path(corner: Int, x: Boolean) = piecewise(keys.map { (dt, c) -> (offUs + dt) / 1_000_000.0 to if (x) c[corner].x else c[corner].y },
+            variable = tVar, maxKeys = 600, tolerance = 0.2)
+        val persp = (0 until 4).joinToString(":") { k -> "x$k='${path(k, true)}':y$k='${path(k, false)}'" }
+        return "scale=$cw:$ch,format=yuva420p,pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
+            retime + "fps=$fps,perspective=$persp:sense=destination:eval=frame"
+    }
+
+    private fun evenAtLeast2(v: Double) = ((v / 2).roundToInt() * 2).coerceAtLeast(2)
 
     /** FFmpeg's chromakey (soft edge = blend) then despill, which the Android shader mirrors. */
     private fun chroma(c: Clip): String {
@@ -145,17 +199,18 @@ class RenderGraph(
     }
 
     /** A piecewise-linear function of t as an FFmpeg expression, simplified to at most [MAX_KEYS] points. */
-    private fun piecewise(points: List<Pair<Double, Double>>): String {
-        var tol = 0.0005
+    private fun piecewise(points: List<Pair<Double, Double>>, variable: String = "t", maxKeys: Int = MAX_KEYS, tolerance: Double = 0.0005): String {
+        var tol = tolerance
         var pts = simplify(points, tol)
-        while (pts.size > MAX_KEYS) { tol *= 2; pts = simplify(points, tol) }
+        while (pts.size > maxKeys) { tol *= 2; pts = simplify(points, tol) }
         if (pts.size == 1 || pts.all { kotlin.math.abs(it.second - pts[0].second) < 1e-6 }) return f(pts[0].second)
-        val terms = mutableListOf("lt(t,${f(pts[0].first)})*${f(pts[0].second)}")
+        val t = variable
+        val terms = mutableListOf("lt($t,${f(pts[0].first)})*${f(pts[0].second)}")
         for ((a, b) in pts.zipWithNext()) {
             val slope = (b.second - a.second) / (b.first - a.first)
-            terms += "gte(t,${f(a.first)})*lt(t,${f(b.first)})*(${f(a.second)}+${f(slope)}*(t-${f(a.first)}))"
+            terms += "gte($t,${f(a.first)})*lt($t,${f(b.first)})*(${f(a.second)}+${f(slope)}*($t-${f(a.first)}))"
         }
-        terms += "gte(t,${f(pts.last().first)})*${f(pts.last().second)}"
+        terms += "gte($t,${f(pts.last().first)})*${f(pts.last().second)}"
         return terms.joinToString("+")
     }
 
@@ -187,6 +242,7 @@ class RenderGraph(
     companion object {
         private const val KEY_STEP_US = 100_000L
         private const val MAX_KEYS = 40
+        private const val LAYER_STEP_US = 1_000_000L / 30
 
         /** Even dimensions that fit the canvas inside maxW×maxH (preview size). */
         fun fit(w: Int, h: Int, maxW: Int, maxH: Int): Pair<Int, Int> {

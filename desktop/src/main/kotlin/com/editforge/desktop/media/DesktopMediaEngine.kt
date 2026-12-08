@@ -78,7 +78,7 @@ class DesktopMediaEngine(
     private fun fileOf(m: Media): File? = m.sha256?.let { media.file(it) }
 
     private fun graph(p: Project, from: Long, to: Long, w: Int, h: Int, dir: File = work) =
-        RenderGraph(p, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font)
+        RenderGraph(p, ff::filterScript, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font)
 
     private fun previewSize(p: Project) = RenderGraph.fit(p.canvas.width, p.canvas.height, 960, 540)
 

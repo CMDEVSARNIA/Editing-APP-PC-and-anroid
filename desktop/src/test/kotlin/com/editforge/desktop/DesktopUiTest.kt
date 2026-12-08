@@ -180,4 +180,45 @@ class DesktopUiTest {
         }
         dir.deleteRecursively()
     }
+
+    /** Surface tracking: a screen replacement pinned to a moving poster, and a label following it. */
+    @Test fun surfaceTrackingWithAttachedLayers() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui6").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Billboard", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            val p0 = e.snapshot()
+            val main = p0.tracks.first { it.kind == TrackKind.VIDEO }.id
+            val textTrack = p0.tracks.first { it.kind == TrackKind.TEXT }.id
+            fun make(name: String, vararg args: String) = File(dir, name).also {
+                ff!!.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y") + args + listOf("-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", it.path))
+            }
+            val street = make("Street.mp4", "-f", "lavfi", "-i", "smptehdbars=s=1280x720:r=30:d=4", "-f", "lavfi", "-i", "testsrc=s=360x220:r=30:d=4",
+                "-filter_complex", "[0][1]overlay=x='120+t*110':y=230")
+            val screen = make("Screen content.mp4", "-f", "lavfi", "-i", "mandelbrot=s=640x400:r=30", "-t", "4")
+            app.import(id, main, 0, street)
+            val footage = e.snapshot().track(main)!!.clips.first()
+            val over = e.addTrack(TrackKind.OVERLAY)
+            app.import(id, over, 0, screen)
+            val replacement = e.snapshot().track(over)!!.clips.first()
+            val label = e.addClip(textTrack, 0, 4_000_000, name = "Label", text = "NOW SHOWING")
+
+            val p = e.snapshot()
+            val quad = listOf(120.0 to 230.0, 480.0 to 230.0, 480.0 to 450.0, 120.0 to 450.0).map { com.editforge.core.geometry.Pt(it.first / 1280, it.second / 720) }
+            val samples = com.editforge.core.tracking.PlaneTracking.run(app.engine!!.frames, footage, p.media.first { it.id == footage.mediaId }, 0, quad)!!
+            val tracker = e.addTracker(footage.id, 0, samples, "Poster")
+            e.attach(replacement.id, tracker, com.editforge.core.model.AttachMode.PIN)
+            e.setTransform(replacement.id, com.editforge.core.model.Transform(scale = 0.9))
+            e.attach(label, tracker, com.editforge.core.model.AttachMode.FOLLOW)
+            e.setTransform(label, com.editforge.core.model.Transform(dy = -0.4))
+
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = replacement.id) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Attach to surface", ignoreCase = true).assertExists()
+            onNodeWithText("Pin to surface").assertExists()
+            shot("desktop-surface", onRoot().captureToImage().toAwtImage())
+        }
+        dir.deleteRecursively()
+    }
 }

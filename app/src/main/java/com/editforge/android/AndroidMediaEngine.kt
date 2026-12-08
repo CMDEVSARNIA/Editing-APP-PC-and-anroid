@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -12,10 +14,6 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore as AndroidMediaStore
-import android.text.Spannable
-import android.text.SpannableString
-import android.text.style.AbsoluteSizeSpan
-import android.text.style.ForegroundColorSpan
 import android.view.SurfaceView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -25,7 +23,6 @@ import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
-import androidx.media3.common.OverlaySettings
 import androidx.media3.common.Player
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
@@ -33,10 +30,7 @@ import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
-import androidx.media3.effect.StaticOverlaySettings
-import androidx.media3.effect.TextOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.CompositionPlayer
 import androidx.media3.transformer.EditedMediaItem
@@ -48,6 +42,7 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.editforge.core.media.MediaStore
 import com.editforge.core.model.Clip
+import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
@@ -77,7 +72,7 @@ import kotlin.math.roundToInt
  *   first sequence on top), padded with transparent frames so lower tracks show through. Every
  *   item is fitted to the canvas, or framed by camera tracking, and keyed if chroma key is on.
  * - Each unmuted track with sound becomes its own audio sequence, mixed together.
- * - Text is drawn by the shared UI during preview and burned in with an [OverlayEffect] on export.
+ * - Text clips are layers too (pictures of the text placed by [CornerPinEffect]), in preview and export.
  *
  * All calls happen on the main thread (Compose effects and click handlers), which is also the
  * thread Media3 requires for the player and the transformer.
@@ -92,7 +87,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     override val playing: StateFlow<Boolean> = _playing
     override val position: StateFlow<Long> = _position
     override val export: StateFlow<ExportState?> = _export
-    override val drawsText = false
+    override val drawsText = true
 
     private var player: CompositionPlayer? = null
     private var loadedKey: Any? = null
@@ -184,12 +179,12 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     }
 
     /** One piece of a clip: timeline [fromUs, toUs) of [clip], playing [m]. Video items get the clip's look at [outW]×[outH]. */
-    private fun item(clip: Clip, m: Media, file: File, fromUs: Long, toUs: Long, fps: Int, audio: Boolean, outW: Int = 0, outH: Int = 0): EditedMediaItem {
+    private fun item(p: Project, clip: Clip, m: Media, file: File, fromUs: Long, toUs: Long, fps: Int, audio: Boolean, outW: Int = 0, outH: Int = 0): EditedMediaItem {
         val uri = Uri.fromFile(file)
         val lengthUs = toUs - fromUs
         if (m.kind == MediaKind.IMAGE) {
             return EditedMediaItem.Builder(MediaItem.Builder().setUri(uri).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
-                .setDurationUs(lengthUs).setFrameRate(fps).setEffects(Effects(emptyList(), look(clip, m, outW, outH))).build()
+                .setDurationUs(lengthUs).setFrameRate(fps).setEffects(Effects(emptyList(), look(p, clip, m, outW, outH))).build()
         }
         val srcStart = RenderPlan.sourceTimeUs(clip, fromUs)
         val srcEnd = RenderPlan.sourceTimeUs(clip, toUs)
@@ -199,18 +194,74 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         return EditedMediaItem.Builder(item)
             .setRemoveAudio(!audio).setRemoveVideo(audio)
             .setSpeed(speedOf(clip.speed))
-            .setEffects(if (audio) Effects(volumeOf(clip.volume), emptyList()) else Effects(emptyList(), look(clip, m, outW, outH)))
+            .setEffects(if (audio) Effects(volumeOf(clip.volume), emptyList()) else Effects(emptyList(), look(p, clip, m, outW, outH)))
             .build()
     }
 
-    /** Chroma key, then either camera tracking or "fit inside the canvas", ending at exactly the canvas size. */
-    private fun look(clip: Clip, m: Media, outW: Int, outH: Int): List<Effect> {
+    /** Chroma key, then camera tracking, a placement (moved/pinned/attached) or "fit inside the canvas", ending at the canvas size. */
+    private fun look(p: Project, clip: Clip, m: Media, outW: Int, outH: Int): List<Effect> {
         val fx = mutableListOf<Effect>()
         clip.chroma?.let { fx += ChromaKeyEffect(it) }
         val cam = clip.camera?.takeIf { m.kind == MediaKind.VIDEO && m.width > 0 && m.height > 0 }
-        fx += if (cam != null) CameraEffect(clip, cam, m, outW, outH)
-        else Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT)
+        fx += when {
+            cam != null -> CameraEffect(clip, cam, m, outW, outH)
+            clip.placed -> CornerPinEffect(p, clip, outW, outH)
+            else -> Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT)
+        }
         return fx
+    }
+
+    /**
+     * Text tracks as layers above the footage (top track first): each text clip is drawn into a
+     * transparent picture the size of its text box and placed by [CornerPinEffect], so text can be
+     * moved, pinned or attached exactly like on Windows.
+     */
+    private fun textSequences(p: Project, outW: Int, outH: Int): List<EditedMediaItemSequence> {
+        val total = p.durationUs
+        return p.tracks.filter { it.kind == TrackKind.TEXT }.asReversed().mapNotNull { track ->
+            val items = mutableListOf<EditedMediaItem>()
+            var at = 0L
+            for (c in track.clips.filter { !it.text.isNullOrBlank() }.sortedBy { it.startUs }) {
+                val start = maxOf(c.startUs, at)
+                if (c.endUs - start < 1_000) continue
+                if (start - at >= 1_000) items += gap(start - at, p.canvas.fps, outW, outH, bottom = false)
+                val png = textPicture(c.text.orEmpty(), outW, outH)
+                items += EditedMediaItem.Builder(MediaItem.Builder().setUri(Uri.fromFile(png)).setImageDurationMs(((c.endUs - start) / 1000).coerceAtLeast(1)).build())
+                    .setDurationUs(c.endUs - start).setFrameRate(p.canvas.fps)
+                    .setEffects(Effects(emptyList(), listOf(CornerPinEffect(p, c, outW, outH))))
+                    .build()
+                at = c.endUs
+            }
+            if (items.isEmpty()) return@mapNotNull null
+            if (total - at >= 1_000) items += gap(total - at, p.canvas.fps, outW, outH, bottom = false)
+            EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
+        }
+    }
+
+    private val outfitBold: Typeface by lazy {
+        runCatching { Typeface.create(context.resources.getFont(R.font.outfit), Typeface.BOLD) }.getOrDefault(Typeface.DEFAULT_BOLD)
+    }
+
+    /** The text drawn like the Windows renderer: white, thin dark outline, lines centred in the text box. */
+    private fun textPicture(text: String, outW: Int, outH: Int): File {
+        val (bw, bh) = LayerGeometry.textBoxSize(text, outW, outH)
+        val f = File(context.cacheDir, "text-${Integer.toHexString(text.hashCode())}-${text.length}-${bw}x$bh.png")
+        if (f.isFile) return f
+        val size = LayerGeometry.fontPx(outH).toFloat()
+        val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = outfitBold; textSize = size; color = Color.WHITE; textAlign = Paint.Align.CENTER }
+        val stroke = Paint(fill).apply { style = Paint.Style.STROKE; strokeWidth = maxOf(1f, size / 10); color = Color.argb(140, 0, 0, 0) }
+        val lines = text.lines()
+        val lineH = size * 1.2f
+        var y = (bh - lineH * lines.size) / 2 - fill.fontMetrics.ascent
+        for (line in lines) {
+            canvas.drawText(line, bw / 2f, y, stroke); canvas.drawText(line, bw / 2f, y, fill)
+            y += lineH
+        }
+        f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        bmp.recycle()
+        return f
     }
 
     private fun gap(lengthUs: Long, fps: Int, outW: Int, outH: Int, bottom: Boolean) =
@@ -234,7 +285,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
                 val m = l.media; val f = m?.let(::fileOf)
                 if (m == null || f == null) continue // not on this phone yet: shows as a gap
                 if (start - at >= 1_000) items += gap(start - at, p.canvas.fps, outW, outH, bottom)
-                items += item(l.clip, m, f, start, l.clip.endUs, p.canvas.fps, audio = false, outW = outW, outH = outH)
+                items += item(p, l.clip, m, f, start, l.clip.endUs, p.canvas.fps, audio = false, outW = outW, outH = outH)
                 at = l.clip.endUs
             }
             if (items.isEmpty()) return@mapIndexedNotNull null
@@ -254,37 +305,22 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
                 val start = maxOf(l.clip.startUs, at)
                 if (l.clip.endUs - start < 1_000) continue
                 if (start > at) b.addGap(start - at)
-                b.addItem(item(l.clip, m, f, start, l.clip.endUs, p.canvas.fps, audio = true))
+                b.addItem(item(p, l.clip, m, f, start, l.clip.endUs, p.canvas.fps, audio = true))
                 at = l.clip.endUs
                 any = true
             }
             if (any) b.build() else null
         }
 
-    private fun composition(p: Project, width: Int, height: Int, burnText: Boolean): Composition? {
-        val sequences = videoSequences(p, width, height) + audioSequences(p)
+    private fun composition(p: Project, width: Int, height: Int): Composition? {
+        var visual = videoSequences(p, width, height)
+        val text = textSequences(p, width, height)
+        // Text only: put it on black, like Windows.
+        if (visual.isEmpty() && text.isNotEmpty()) visual = listOf(EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
+            .addItem(gap(p.durationUs, p.canvas.fps, width, height, bottom = true)).build())
+        val sequences = text + visual + audioSequences(p)
         if (sequences.isEmpty()) return null
-        val video = mutableListOf<Effect>()
-        if (burnText && RenderPlan.textClips(p).isNotEmpty()) video += OverlayEffect(listOf(Captions(p, height)))
-        return Composition.Builder(sequences).setEffects(Effects(emptyList(), video)).build()
-    }
-
-    /** Text clips, positioned like the Windows renderer (centred, 72% down, 4.5% of the height). */
-    @androidx.annotation.OptIn(UnstableApi::class, ExperimentalApi::class)
-    private class Captions(p: Project, height: Int) : TextOverlay() {
-        private val clips = RenderPlan.textClips(p)
-        private val size = (height * 0.045).roundToInt().coerceAtLeast(10)
-        private val shown = StaticOverlaySettings.Builder().setBackgroundFrameAnchor(0f, -0.44f).build()
-        private val hidden = StaticOverlaySettings.Builder().setAlphaScale(0f).build()
-        private fun at(t: Long) = clips.lastOrNull { t in it }
-        override fun getText(presentationTimeUs: Long): SpannableString {
-            val s = SpannableString(at(presentationTimeUs)?.text ?: " ")
-            s.setSpan(AbsoluteSizeSpan(size), 0, s.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-            s.setSpan(ForegroundColorSpan(Color.WHITE), 0, s.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-            return s
-        }
-        override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
-            if (at(presentationTimeUs) != null) shown else hidden
+        return Composition.Builder(sequences).build()
     }
 
     // ---- Preview -------------------------------------------------------------------------------
@@ -306,7 +342,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         val key = p.copy(name = "") to RenderPlan.usedMedia(p).map { fileOf(it) != null }
         if (key == loadedKey) return true
         val (w, h) = previewSize(p)
-        val c = composition(p, w, h, burnText = false) ?: run { loadedKey = null; return false }
+        val c = composition(p, w, h) ?: run { loadedKey = null; return false }
         player().apply { setComposition(c, atUs / 1000); prepare() }
         loadedKey = key
         return true
@@ -356,7 +392,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
             _export.value = ExportState(0f, "Waiting for ${missing.size} file(s) from your other device", error = "Some media isn't on this phone yet.", running = false)
             return
         }
-        val c = composition(project, project.canvas.width, project.canvas.height, burnText = true) ?: run {
+        val c = composition(project, project.canvas.width / 2 * 2, project.canvas.height / 2 * 2) ?: run {
             _export.value = ExportState(0f, "Nothing to export", error = "Add a clip first.", running = false)
             return
         }

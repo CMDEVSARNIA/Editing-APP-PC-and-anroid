@@ -7,7 +7,11 @@ data class Project(
     val canvas: Canvas,
     val tracks: List<Track>,
     val media: List<Media>,
+    /** Surface trackers (planar tracks) that layers can be attached to. */
+    val trackers: List<PlaneTracker> = emptyList(),
 ) {
+    fun mediaOf(c: Clip): Media? = c.mediaId?.let { id -> media.firstOrNull { it.id == id } }
+    fun tracker(id: String): PlaneTracker? = trackers.firstOrNull { it.id == id }
     val durationUs: Long get() = tracks.flatMap { it.clips }.maxOfOrNull { it.endUs } ?: 0L
     fun clip(id: String): Clip? = tracks.firstNotNullOfOrNull { t -> t.clips.firstOrNull { it.id == id } }
     fun track(id: String): Track? = tracks.firstOrNull { it.id == id }
@@ -56,7 +60,13 @@ data class Clip(
     val chroma: ChromaKey? = null,
     /** Camera tracking: the frame follows a subject. Null when off. */
     val camera: CameraTrack? = null,
+    /** Position, scale and rotation relative to where the layer normally sits. */
+    val transform: Transform = Transform.NONE,
+    /** Parent: a surface tracker this layer is pinned to or follows. */
+    val attach: Attachment? = null,
 ) {
+    /** Whether the layer is drawn through [LayerGeometry] (moved, attached) rather than simply fitted. */
+    val placed: Boolean get() = camera == null && (transform != Transform.NONE || attach != null)
     val endUs: Long get() = startUs + durationUs
     operator fun contains(timeUs: Long) = timeUs in startUs until endUs
 }

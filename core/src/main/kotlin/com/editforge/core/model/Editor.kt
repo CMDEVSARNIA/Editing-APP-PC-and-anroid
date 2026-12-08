@@ -95,16 +95,22 @@ class Editor internal constructor(
                     ChromaKey(c.toInt() and 0xFFFFFF, f.double("keySim") ?: 0.25, f.double("keySmooth") ?: 0.08, f.double("keySpill") ?: 0.5)
                 },
                 camera = CameraTrack.decode(f.str("camPath"))?.let { CameraTrack(it, f.double("camZoom") ?: 1.3, f.bool("camKeep")) },
+                transform = Transform(f.double("tx") ?: 0.0, f.double("ty") ?: 0.0, f.double("ts") ?: 1.0, f.double("tr") ?: 0.0),
+                attach = f.str("parent")?.let { Attachment(it, enumOr(f.str("attach"), AttachMode.PIN)) },
             )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
             Track(id, enumOr(f.str("kind"), TrackKind.VIDEO), f.str("name") ?: "Track", f.double("order") ?: 0.0,
                 f.bool("muted"), f.bool("locked"), clips[id].orEmpty().sortedWith(compareBy({ it.startUs }, { it.id })))
         }.sortedWith(compareBy({ it.order }, { it.id }))
+        val trackers = doc.entitiesOf("tracker").filterNot { it.value.bool("deleted") }.mapNotNull { (id, f) ->
+            val samples = PlaneTracker.decode(f.str("path")) ?: return@mapNotNull null
+            PlaneTracker(id, f.str("clip") ?: return@mapNotNull null, f.str("name") ?: "Tracker", f.long("anchor") ?: samples.first().timeUs, samples)
+        }.sortedBy { it.name }
         return Project(
             doc.projectId, p.str("name") ?: "Untitled",
             Canvas(p.long("w")?.toInt() ?: 1080, p.long("h")?.toInt() ?: 1920, p.long("fps")?.toInt() ?: 30),
-            tracks, media,
+            tracks, media, trackers,
         )
     }
 
@@ -235,6 +241,35 @@ class Editor internal constructor(
         if (track != null) { put(k, "camZoom", track.zoom.coerceIn(1.0, CameraTrack.MAX_ZOOM)); put(k, "camKeep", track.keepSize) }
     }
 
+    /** Moves, scales or turns a layer (relative to its default spot, or within its surface when pinned). */
+    fun setTransform(clipId: String, t: Transform) = edit("Transform") {
+        val k = "clip:$clipId"
+        put(k, "tx", t.dx.coerceIn(-2.0, 2.0)); put(k, "ty", t.dy.coerceIn(-2.0, 2.0))
+        put(k, "ts", t.scale.coerceIn(0.05, 10.0)); put(k, "tr", t.rotation.coerceIn(-360.0, 360.0))
+    }
+
+    /** Parents a layer to a surface tracker, or detaches it (null). */
+    fun attach(clipId: String, trackerId: String?, mode: AttachMode = AttachMode.PIN) = edit(if (trackerId == null) "Detach" else "Attach to tracker") {
+        put("clip:$clipId", "parent", trackerId)
+        if (trackerId != null) put("clip:$clipId", "attach", mode.name)
+    }
+
+    /** Saves a tracked surface on [clipId]'s footage. Returns the tracker id. */
+    fun addTracker(clipId: String, anchorUs: Long, samples: List<QuadSample>, name: String? = null): String = edit("Track surface") {
+        val id = newId()
+        val k = "tracker:$id"
+        val n = name ?: "Surface ${snapshot().trackers.size + 1}"
+        put(k, "clip", clipId); put(k, "name", n); put(k, "anchor", anchorUs)
+        put(k, "path", PlaneTracker(id, clipId, n, anchorUs, samples).encode())
+        id
+    }
+
+    /** Deletes a tracker; layers attached to it stay where they are at that moment's default. */
+    fun deleteTracker(id: String) = edit("Delete tracker") {
+        put("tracker:$id", "deleted", true)
+        snapshot().tracks.flatMap { it.clips }.filter { it.attach?.trackerId == id }.forEach { put("clip:${it.id}", "parent", JsonNull) }
+    }
+
     /** Changes how tight the tracked camera frames the subject, without tracking again. */
     fun setCameraFraming(clipId: String, zoom: Double, keepSize: Boolean) = edit("Camera framing") {
         put("clip:$clipId", "camZoom", zoom.coerceIn(1.0, CameraTrack.MAX_ZOOM)); put("clip:$clipId", "camKeep", keepSize)
@@ -255,7 +290,8 @@ class Editor internal constructor(
     private val projectKey get() = "project:${doc.projectId}"
 
     companion object {
-        private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep")
+        private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep",
+            "tx", "ty", "ts", "tr", "parent", "attach")
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
         private fun defaultTrackName(kind: TrackKind) = when (kind) {
             TrackKind.VIDEO -> "Main"; TrackKind.OVERLAY -> "Overlay"; TrackKind.AUDIO -> "Audio"

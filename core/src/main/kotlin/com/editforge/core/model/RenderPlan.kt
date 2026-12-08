@@ -10,8 +10,6 @@ package com.editforge.core.model
 object RenderPlan {
     data class Layer(val track: Track, val clip: Clip, val media: Media?)
 
-    private fun Project.mediaOf(c: Clip) = c.mediaId?.let { id -> media.firstOrNull { it.id == id } }
-
     fun visualLayers(p: Project): List<Layer> =
         p.tracks.filter { it.kind == TrackKind.VIDEO || it.kind == TrackKind.OVERLAY }
             .flatMap { t -> t.clips.map { Layer(t, it, p.mediaOf(it)) } }

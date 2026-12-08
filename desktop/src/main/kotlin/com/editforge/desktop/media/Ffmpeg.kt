@@ -59,6 +59,16 @@ class Ffmpeg(val ffmpeg: File, val ffprobe: File) {
      * The best H.264 encoder that actually works on this PC: hardware first (NVIDIA, Intel, AMD,
      * Windows Media Foundation), then OpenH264, then x264 if this build has it.
      */
+    /** Major version (e.g. 7), or 0 if unknown. */
+    val major: Int by lazy {
+        runCatching { Regex("""version n?(\d+)""").find(String(run(ffmpeg, listOf("-hide_banner", "-version"), 20)))?.groupValues?.get(1)?.toInt() }
+            .getOrNull() ?: 0
+    }
+
+    /** Arguments that read the filter graph from [file] (relative to the working directory). */
+    fun filterScript(file: String): List<String> =
+        if (major >= 7 || major == 0) listOf("-/filter_complex", file) else listOf("-filter_complex_script", file)
+
     val h264Encoder: String by lazy {
         val listed = runCatching { String(run(ffmpeg, listOf("-hide_banner", "-encoders"), 20)) }.getOrDefault("")
         listOf("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264", "libx264").firstOrNull { enc ->
