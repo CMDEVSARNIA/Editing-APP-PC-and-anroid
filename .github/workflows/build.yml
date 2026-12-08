@@ -29,6 +29,9 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0" > /dev/null
       - uses: gradle/actions/setup-gradle@v4
+      # The render tests skip themselves without FFmpeg, so make sure it's there.
+      - name: FFmpeg for the render tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null && ffmpeg -hide_banner -version | head -1
       - name: Tests
         run: ./gradlew --no-daemon :core:test :desktop:test
       - name: Build APK
@@ -79,8 +82,28 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "21" }
       - uses: gradle/actions/setup-gradle@v4
+      # LGPL build (no GPL encoders): bundled into the installer, so users install nothing else,
+      # and put on PATH for the tests. The app finds its H.264 encoder at runtime (GPU first).
+      - name: Download FFmpeg for Windows
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          ASSET=$(gh release view latest --repo BtbN/FFmpeg-Builds --json assets -q '.assets[].name' \
+            | grep -E '^ffmpeg-n[0-9.]+-latest-win64-lgpl-[0-9.]+\.zip$' | sort -V | tail -1)
+          echo "Using $ASSET"
+          gh release download latest --repo BtbN/FFmpeg-Builds --pattern "$ASSET" --dir ffdl
+          unzip -q "ffdl/$ASSET" -d ffdl
+          DIR=desktop/appResources/windows-x64/ffmpeg
+          mkdir -p "$DIR"
+          cp ffdl/*/bin/ffmpeg.exe ffdl/*/bin/ffprobe.exe "$DIR"/
+          cp ffdl/*/LICENSE.txt "$DIR"/FFMPEG-LICENSE.txt
+          echo "$ASSET" > "$DIR"/FFMPEG-BUILD.txt
+          cygpath -w "$PWD/$DIR" >> "$GITHUB_PATH"
+          "$DIR/ffmpeg.exe" -hide_banner -version | head -1
       - name: Tests (Windows)
         run: ./gradlew --no-daemon -Peditforge.desktopOnly=true :core:test :desktop:test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: windows-test-report, path: desktop/build/reports/tests }
       - name: Build the installers
         run: ./gradlew --no-daemon -Peditforge.desktopOnly=true :desktop:packageExe :desktop:packageMsi
       - name: Name the installers

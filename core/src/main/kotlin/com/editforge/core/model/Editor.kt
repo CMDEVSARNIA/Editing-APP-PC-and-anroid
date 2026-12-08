@@ -86,7 +86,7 @@ class Editor internal constructor(
         val p = doc.entitiesOf("project")[doc.projectId].orEmpty()
         val media = doc.entitiesOf("media").filterNot { it.value.bool("deleted") }.map { (id, f) ->
             Media(id, f.str("name") ?: "Media", enumOr(f.str("kind"), MediaKind.VIDEO), f.long("dur") ?: 0,
-                f.long("w")?.toInt() ?: 0, f.long("h")?.toInt() ?: 0, f.str("sha256"))
+                f.long("w")?.toInt() ?: 0, f.long("h")?.toInt() ?: 0, f.str("sha256"), f.long("size") ?: 0, f.str("ext") ?: "bin")
         }
         val clips = doc.entitiesOf("clip").filterNot { it.value.bool("deleted") }.map { (id, f) ->
             Clip(id, f.str("track") ?: "", f.str("media"), f.str("name") ?: "Clip", f.long("start") ?: 0,
@@ -129,12 +129,16 @@ class Editor internal constructor(
 
     // ------------------------------------------------------------------ media & clips
 
-    fun addMedia(name: String, kind: MediaKind, durationUs: Long, width: Int = 0, height: Int = 0, sha256: String? = null): String =
+    fun addMedia(name: String, kind: MediaKind, durationUs: Long, width: Int = 0, height: Int = 0, sha256: String? = null,
+                 sizeBytes: Long = 0, ext: String = name.substringAfterLast('.', "bin").lowercase()): String =
         edit("Import media") {
+            // The same file imported twice is one media entry.
+            if (sha256 != null) snapshot().media.firstOrNull { it.sha256 == sha256 }?.let { return@edit it.id }
             val id = newId()
             val k = "media:$id"
             put(k, "name", name); put(k, "kind", kind.name); put(k, "dur", durationUs)
             put(k, "w", width); put(k, "h", height); put(k, "sha256", sha256)
+            put(k, "size", sizeBytes); put(k, "ext", ext)
             id
         }
 

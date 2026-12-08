@@ -1,10 +1,10 @@
 package com.editforge.android
 
-import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -46,6 +46,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.editforge.core.model.MediaKind
 import com.editforge.core.sync.Msg
 import com.editforge.ui.EditForgeTheme
@@ -85,39 +89,62 @@ class MainActivity : ComponentActivity() {
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
             val id = open ?: return@rememberLauncherForActivityResult
             val (track, start) = pending ?: return@rememberLauncherForActivityResult
-            var at = start
-            uris.forEach { uri -> at += importUri(app, id, track, at, uri) }
+            lifecycleScope.launch {
+                var at = start
+                uris.forEach { uri -> at += importUri(app, id, track, at, uri) }
+            }
         }
         val id = open
         if (id == null) {
             HomeScreen(app.workspace, app.hub, logo, onOpen = { open = it }) { ConnectCard(app) }
         } else {
-            BackHandler { open = null }
-            EditorScreen(app.workspace, id, app.hub, logo, onBack = { open = null }, onImport = { track, at ->
+            BackHandler { app.engine.pause(); open = null }
+            EditorScreen(app.workspace, id, app.hub, logo, engine = app.engine, onBack = { app.engine.pause(); open = null }, onImport = { track, at ->
                 pending = track to at
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
             })
         }
     }
 
-    /** Adds the picked file to the timeline; returns its length. The file itself stays on this phone for now. */
-    private fun importUri(app: EditForgeApp, projectId: String, trackId: String, atUs: Long, uri: Uri): Long {
-        runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    /**
+     * Copies the picked file into EditForge's media folder (so it can be sent to the PC and survives the
+     * gallery deleting it), then adds it to the timeline. Returns its length.
+     */
+    private suspend fun importUri(app: EditForgeApp, projectId: String, trackId: String, atUs: Long, uri: Uri): Long {
         val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: "Clip"
-        val isImage = contentResolver.getType(uri)?.startsWith("image/") == true
+        val mime = contentResolver.getType(uri).orEmpty()
+        val isImage = mime.startsWith("image/")
+        val ext = name.substringAfterLast('.', "").lowercase().takeIf { it.length in 1..5 }
+            ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: if (isImage) "jpg" else "mp4"
+        val (sha, file) = withContext(Dispatchers.IO) {
+            val sha = contentResolver.openInputStream(uri)?.use { app.media.importStream(it, ext) } ?: return@withContext null
+            sha to app.media.file(sha)
+        } ?: return 0L
         var w = 0; var h = 0
-        val durationUs = if (isImage) 3_000_000L else runCatching {
-            MediaMetadataRetriever().use { r ->
-                r.setDataSource(this, uri)
-                w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5_000L) * 1000
-            }
-        }.getOrDefault(5_000_000L)
+        val durationUs = if (isImage) 3_000_000L else withContext(Dispatchers.IO) {
+            runCatching {
+                val r = MediaMetadataRetriever()
+                try {
+                    r.setDataSource(file?.absolutePath)
+                    w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    val rotation = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    if (rotation == 90 || rotation == 270) { val t = w; w = h; h = t }
+                    (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5_000L) * 1000
+                } finally {
+                    r.release() // not AutoCloseable before Android 10
+                }
+            }.getOrDefault(5_000_000L)
+        }
+        val kind = when {
+            isImage -> MediaKind.IMAGE
+            mime.startsWith("audio/") -> MediaKind.AUDIO
+            else -> MediaKind.VIDEO
+        }
         val e = app.workspace.editor(projectId)
-        val media = e.addMedia(name, if (isImage) MediaKind.IMAGE else MediaKind.VIDEO, durationUs, w, h)
+        val media = e.addMedia(name, kind, durationUs, w, h, sha256 = sha, sizeBytes = file?.length() ?: 0L, ext = ext)
         e.addClip(trackId, atUs, durationUs, mediaId = media, name = name.substringBeforeLast('.'))
         return durationUs
     }

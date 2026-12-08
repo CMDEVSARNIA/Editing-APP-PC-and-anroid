@@ -71,8 +71,9 @@ fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String
     if (id == null) {
         HomeScreen(app.workspace, app.hub, logo, onOpen = { open = it }) { PairingCard(app) }
     } else {
-        EditorScreen(app.workspace, id, app.hub, logo, onBack = { open = null },
-            onImport = { track, at -> pickFiles().fold(at) { t, f -> app.import(id, track, t, f); app.workspace.editor(id).snapshot().durationUs } })
+        EditorScreen(app.workspace, id, app.hub, logo, onBack = { app.engine?.pause(); open = null },
+            onImport = { track, at -> pickFiles().fold(at) { t, f -> t + app.import(id, track, t, f) } },
+            engine = app.engine)
     }
 }
 

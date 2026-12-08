@@ -79,6 +79,9 @@ class Workspace(
         editor(projectId).edit("Delete project") { put("project:$projectId", "deleted", true) }
     }
 
+    /** Redraw without an edit (e.g. a media file just finished downloading). */
+    fun touch() { _revision.value++ }
+
     /** Applies ops from this device or a peer. Returns the ones that were new. */
     fun ingest(projectId: String, ops: List<Op>, source: Any?): List<Op> {
         if (ops.isEmpty()) return ops

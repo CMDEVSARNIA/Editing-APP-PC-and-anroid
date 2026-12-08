@@ -68,6 +68,9 @@ data class Media(
     val height: Int,
     /** Content hash: how another device knows it has (or still needs) the same file. */
     val sha256: String?,
+    val sizeBytes: Long,
+    /** File extension, so a received file keeps a type players recognize. */
+    val ext: String,
 )
 
 data class ProjectSummary(val id: String, val name: String, val canvas: Canvas, val clipCount: Int, val durationUs: Long)

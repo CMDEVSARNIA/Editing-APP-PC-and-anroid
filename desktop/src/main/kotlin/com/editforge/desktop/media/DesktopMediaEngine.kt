@@ -1,0 +1,256 @@
+package com.editforge.desktop.media
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.editforge.core.media.MediaStore
+import com.editforge.core.model.Media
+import com.editforge.core.model.Project
+import com.editforge.ui.ExportState
+import com.editforge.ui.MediaEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.Image
+import org.jetbrains.skia.ImageInfo
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.File
+import java.nio.file.Files
+import javax.sound.sampled.AudioFormat
+import javax.sound.sampled.AudioSystem
+import javax.sound.sampled.SourceDataLine
+
+/**
+ * Windows preview and export, all through [RenderGraph]: a paused seek renders one frame of the
+ * real composite; playback streams the composite at preview size with its audio mix, video
+ * following the audio clock; export renders the same graph at full size to MP4.
+ */
+class DesktopMediaEngine(
+    private val ff: Ffmpeg,
+    private val media: MediaStore,
+    private val exportDir: File,
+) : MediaEngine {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val work: File = Files.createTempDirectory("editforge-render").toFile().apply { deleteOnExit() }
+    private val font: File = File(work, "font.ttf").apply {
+        DesktopMediaEngine::class.java.classLoader.getResourceAsStream("fonts/Outfit-Bold.ttf")!!.use { i -> outputStream().use { i.copyTo(it) } }
+    }
+
+    private val frame = MutableStateFlow<ImageBitmap?>(null)
+    private val _playing = MutableStateFlow(false)
+    override val playing: StateFlow<Boolean> = _playing.asStateFlow()
+    private val _position = MutableStateFlow(0L)
+    override val position: StateFlow<Long> = _position.asStateFlow()
+    private val _export = MutableStateFlow<ExportState?>(null)
+    override val export: StateFlow<ExportState?> = _export.asStateFlow()
+    override val drawsText = true
+
+    private val seeks = Channel<Pair<Project, Long>>(Channel.CONFLATED)
+    private var playJob: Job? = null
+    private var exportProcess: Process? = null
+
+    init {
+        scope.launch { for ((p, t) in seeks) runCatching { frame.value = renderFrame(p, t) } }
+    }
+
+    private fun fileOf(m: Media): File? = m.sha256?.let { media.file(it) }
+
+    private fun graph(p: Project, from: Long, to: Long, w: Int, h: Int, dir: File = work) =
+        RenderGraph(p, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font)
+
+    private fun previewSize(p: Project) = RenderGraph.fit(p.canvas.width, p.canvas.height, 960, 540)
+
+    /** One composited frame at [t], at preview size, as BGRA. Exposed for tests. */
+    fun renderFrameBgra(p: Project, t: Long): Pair<Pair<Int, Int>, ByteArray> {
+        val (w, h) = previewSize(p)
+        val g = graph(p, t, t + 1_000_000L / p.canvas.fps, w, h)
+        val bytes = ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error") + g.build(audio = false) +
+            listOf("-map", "[vout]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 60, work)
+        return (w to h) to bytes
+    }
+
+    private fun renderFrame(p: Project, t: Long): ImageBitmap? {
+        val (size, bytes) = renderFrameBgra(p, t)
+        return if (bytes.size >= size.first * size.second * 4) toBitmap(bytes, size.first, size.second) else null
+    }
+
+    override fun seek(project: Project, timeUs: Long) {
+        if (_playing.value) return
+        seeks.trySend(project to timeUs.coerceAtLeast(0))
+    }
+
+    override fun play(project: Project, fromUs: Long) {
+        pause()
+        val start = if (fromUs >= project.durationUs - 100_000) 0L else fromUs
+        _position.value = start
+        _playing.value = true
+        playJob = scope.launch { runPlayback(project, start) }
+    }
+
+    override fun pause() {
+        _playing.value = false
+        playJob?.cancel()
+        playJob = null
+    }
+
+    private suspend fun runPlayback(p: Project, start: Long) {
+        val (w, h) = previewSize(p)
+        val end = p.durationUs
+        val fps = p.canvas.fps
+        val video = ff.start(graph(p, start, end, w, h).build(audio = false) +
+            listOf("-map", "[vout]", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), work)
+        val audio = AudioOut.open(ff, graph(p, start, end, w, h).build(video = false) +
+            listOf("-map", "[aout]", "-f", "s16le", "-ac", "2", "-ar", "48000", "-"), work)
+        val t0 = System.nanoTime()
+        val clock: () -> Long = audio?.let { a -> { a.positionUs() } } ?: { (System.nanoTime() - t0) / 1000 }
+        val frameBytes = w * h * 4
+        val input = DataInputStream(video.inputStream.buffered(frameBytes * 2))
+        val buf = ByteArray(frameBytes)
+        var index = 0L
+        try {
+            while (currentCoroutineContext().isActive && _playing.value) {
+                try { runInterruptible { input.readFully(buf) } } catch (_: EOFException) { break }
+                val pts = index * 1_000_000 / fps
+                index++
+                if (pts + 1_000_000 / fps < clock()) continue // late: drop
+                val wait = pts - clock()
+                if (wait > 0) delay(wait / 1000)
+                frame.value = toBitmap(buf, w, h)
+                _position.value = start + pts
+            }
+        } finally {
+            video.destroyForcibly()
+            audio?.close()
+            if (_playing.value) { _playing.value = false; _position.value = end }
+        }
+    }
+
+    override fun startExport(project: Project) {
+        if (_export.value?.running == true) return
+        val missing = missing(project)
+        if (missing.isNotEmpty()) {
+            _export.value = ExportState(0f, "", error = "Waiting for ${missing.size} file(s) from your other device", running = false)
+            return
+        }
+        exportDir.mkdirs()
+        val safe = project.name.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifEmpty { "EditForge" }
+        var out = File(exportDir, "$safe.mp4")
+        var n = 2
+        while (out.exists()) out = File(exportDir, "$safe ($n).mp4").also { n++ }
+        val target = out
+        _export.value = ExportState(0f, "Starting…")
+        scope.launch {
+            val job = Files.createTempDirectory(work.toPath(), "export").toFile()
+            font.copyTo(File(job, font.name), overwrite = true)
+            val g = graph(project, 0, project.durationUs, project.canvas.width / 2 * 2, project.canvas.height / 2 * 2, job)
+            val enc = ff.h264Encoder
+            val args = g.build() + listOf("-map", "[vout]", "-map", "[aout]",
+                "-c:v", enc, "-b:v", if (project.canvas.height * project.canvas.width > 2_100_000) "24M" else "12M",
+                "-pix_fmt", "yuv420p", "-r", project.canvas.fps.toString(),
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", Ffmpeg.secs(g.durationUs),
+                "-progress", "pipe:1", "-y", target.path)
+            val log = File(job, "ffmpeg.log")
+            val p = ff.start(args, job, log)
+            exportProcess = p
+            p.inputStream.bufferedReader().forEachLine { line ->
+                if (line.startsWith("out_time_us=")) line.substringAfter('=').toLongOrNull()?.let { us ->
+                    _export.value = ExportState((us.toFloat() / g.durationUs).coerceIn(0f, 1f), "Exporting with $enc")
+                }
+            }
+            val code = p.waitFor()
+            exportProcess = null
+            _export.value = when {
+                code == 0 && target.isFile -> ExportState(1f, "Saved", outputPath = target.path, running = false)
+                _export.value?.message == "Cancelled" -> null
+                else -> ExportState(0f, "", error = "Export failed: " + log.readText().lines().lastOrNull { it.isNotBlank() }.orEmpty(), running = false)
+                    .also { target.delete() }
+            }
+            job.deleteRecursively()
+        }
+    }
+
+    override fun cancelExport() {
+        _export.value = ExportState(0f, "Cancelled", running = false)
+        exportProcess?.destroyForcibly()
+    }
+
+    override fun dismissExport() { _export.value = null }
+
+    override fun reveal(path: String) {
+        runCatching { java.awt.Desktop.getDesktop().open(File(path).parentFile) }
+    }
+
+    override fun missing(project: Project): List<Media> =
+        com.editforge.core.model.RenderPlan.usedMedia(project).filter { fileOf(it) == null }
+
+    @Composable
+    override fun Frame(project: Project, timeUs: Long, modifier: Modifier) {
+        val img by frame.collectAsState()
+        img?.let { Image(it, contentDescription = null, modifier = modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+    }
+
+    fun close() {
+        pause()
+        exportProcess?.destroyForcibly()
+        work.deleteRecursively()
+    }
+
+    private fun toBitmap(bgra: ByteArray, w: Int, h: Int): ImageBitmap =
+        Image.makeRaster(ImageInfo(w, h, ColorType.BGRA_8888, ColorAlphaType.PREMUL), bgra.copyOf(w * h * 4), w * 4).toComposeImageBitmap()
+}
+
+/** PCM from ffmpeg into the default sound device; the line's play position is the playback clock. */
+class AudioOut private constructor(private val process: Process, private val line: SourceDataLine) {
+    @Volatile private var closed = false
+    private val pump = Thread {
+        val buf = ByteArray(8192)
+        try {
+            while (!closed) {
+                val n = process.inputStream.read(buf)
+                if (n < 0) break
+                line.write(buf, 0, n - n % 4)
+            }
+        } catch (_: Exception) {
+        }
+    }.apply { isDaemon = true; name = "editforge-audio" }
+
+    init { line.start(); pump.start() }
+
+    fun positionUs(): Long = line.microsecondPosition
+
+    fun close() {
+        closed = true
+        process.destroyForcibly()
+        runCatching { line.stop(); line.flush(); line.close() }
+    }
+
+    companion object {
+        private val FORMAT = AudioFormat(48_000f, 16, 2, true, false)
+
+        /** Null when there's no sound device; playback then follows the wall clock. */
+        fun open(ff: Ffmpeg, args: List<String>, dir: File): AudioOut? = runCatching {
+            val line = AudioSystem.getSourceDataLine(FORMAT)
+            line.open(FORMAT, 48_000 * 4 / 5)
+            AudioOut(ff.start(args, dir), line)
+        }.getOrNull()
+    }
+}

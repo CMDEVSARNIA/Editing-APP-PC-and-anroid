@@ -1,0 +1,94 @@
+package com.editforge.desktop.media
+
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+class FfmpegException(message: String) : Exception(message)
+
+/**
+ * The bundled ffmpeg/ffprobe (same layout as ClipForge). Search order: the `editforge.ffmpeg.dir`
+ * property, the installer's app resources (`compose.application.resources.dir`), then the PATH.
+ */
+class Ffmpeg(val ffmpeg: File, val ffprobe: File) {
+    private val audioCache = ConcurrentHashMap<String, Boolean>()
+
+    /** Runs a short command; returns stdout. Throws with the last stderr line on failure. */
+    fun run(tool: File, args: List<String>, timeoutS: Long = 120, dir: File? = null): ByteArray {
+        val p = ProcessBuilder(listOf(tool.path) + args).directory(dir).start()
+        val err = StringBuffer()
+        val errReader = Thread { err.append(String(p.errorStream.readBytes()).takeLast(1500)) }.apply { isDaemon = true; start() }
+        try {
+            val out = p.inputStream.readBytes()
+            if (!p.waitFor(timeoutS, TimeUnit.SECONDS)) throw FfmpegException("${tool.name} timed out")
+            errReader.join(1000)
+            if (p.exitValue() != 0) throw FfmpegException("${tool.name} failed: ${err.toString().trim().lines().takeLast(3).joinToString(" | ")}")
+            return out
+        } finally {
+            p.destroyForcibly()
+        }
+    }
+
+    /** A long-running ffmpeg whose stdout the caller streams (preview, export). */
+    fun start(args: List<String>, dir: File? = null, stderrTo: File? = null): Process =
+        ProcessBuilder(listOf(ffmpeg.path, "-hide_banner", "-loglevel", "error", "-nostdin") + args)
+            .directory(dir)
+            .redirectError(stderrTo?.let { ProcessBuilder.Redirect.to(it) } ?: ProcessBuilder.Redirect.DISCARD)
+            .start()
+
+    /** Duration (µs), width, height of a media file. */
+    fun probe(file: File): Probe {
+        val out = String(run(ffprobe, listOf("-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
+            "-of", "default=nw=1", file.path), 30))
+        val kv = out.lines().mapNotNull { l -> l.split('=', limit = 2).takeIf { it.size == 2 }?.let { it[0] to it[1] } }
+        val types = kv.filter { it.first == "codec_type" }.map { it.second }
+        audioCache[file.path] = "audio" in types
+        return Probe(
+            durationUs = ((kv.firstOrNull { it.first == "duration" }?.second?.toDoubleOrNull() ?: 0.0) * 1_000_000).toLong(),
+            width = kv.firstOrNull { it.first == "width" }?.second?.toIntOrNull() ?: 0,
+            height = kv.firstOrNull { it.first == "height" }?.second?.toIntOrNull() ?: 0,
+            hasAudio = "audio" in types,
+            hasVideo = "video" in types,
+        )
+    }
+
+    fun hasAudio(file: File): Boolean = audioCache[file.path] ?: runCatching { probe(file).hasAudio }.getOrDefault(false)
+
+    /**
+     * The best H.264 encoder that actually works on this PC: hardware first (NVIDIA, Intel, AMD,
+     * Windows Media Foundation), then OpenH264, then x264 if this build has it.
+     */
+    val h264Encoder: String by lazy {
+        val listed = runCatching { String(run(ffmpeg, listOf("-hide_banner", "-encoders"), 20)) }.getOrDefault("")
+        listOf("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264", "libx264").firstOrNull { enc ->
+            Regex("\\s$enc\\s").containsMatchIn(listed) && runCatching {
+                run(ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.2",
+                    "-c:v", enc, "-pix_fmt", "yuv420p", "-f", "null", "-"), 30)
+            }.isSuccess
+        } ?: "mpeg4"
+    }
+
+    companion object {
+        private val windows = System.getProperty("os.name").orEmpty().startsWith("Windows", true)
+        private fun exe(name: String) = if (windows) "$name.exe" else name
+
+        fun candidates(): List<File> = buildList {
+            System.getProperty("editforge.ffmpeg.dir")?.takeIf { it.isNotBlank() }?.let { add(File(it)) }
+            System.getProperty("compose.application.resources.dir")?.takeIf { it.isNotBlank() }?.let { add(File(it)); add(File(it, "ffmpeg")) }
+            System.getenv("PATH")?.split(File.pathSeparatorChar)?.filter { it.isNotBlank() }?.forEach { add(File(it)) }
+        }
+
+        fun locate(dirs: List<File> = candidates()): Ffmpeg? {
+            for (d in dirs) {
+                val f = File(d, exe("ffmpeg")); val p = File(d, exe("ffprobe"))
+                if (f.isFile && p.isFile) return Ffmpeg(f, p)
+            }
+            return null
+        }
+
+        fun secs(us: Long): String = String.format(Locale.US, "%.6f", us / 1_000_000.0)
+    }
+}
+
+data class Probe(val durationUs: Long, val width: Int, val height: Int, val hasAudio: Boolean, val hasVideo: Boolean)

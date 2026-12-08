@@ -65,12 +65,23 @@ fun EditorScreen(
     logo: Painter,
     onBack: () -> Unit,
     onImport: (trackId: String, atUs: Long) -> Unit,
+    engine: MediaEngine? = null,
 ) {
     val revision by workspace.revision.collectAsState()
     val peers by hub.peers.collectAsState()
     val editor = remember(projectId) { workspace.editor(projectId) }
     val project = remember(revision, projectId) { editor.snapshot() }
     var playhead by remember { mutableLongStateOf(0L) }
+    val playing by (engine?.playing ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    val playPos by (engine?.position ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L) }).collectAsState()
+    val exportState by (engine?.export ?: remember { kotlinx.coroutines.flow.MutableStateFlow<ExportState?>(null) }).collectAsState()
+    val transfers by hub.transfers.collectAsState()
+    LaunchedEffect(playPos, playing) { if (playing) playhead = playPos }
+    // Paused: show the real frame under the playhead, re-rendered after every edit.
+    LaunchedEffect(project, playhead, playing) { if (!playing) engine?.seek(project, playhead) }
+    val setPlayhead: (Long) -> Unit = { t -> if (playing) engine?.pause(); playhead = t }
+    val togglePlay: () -> Unit = { if (playing) engine?.pause() else engine?.play(project, playhead) }
+    val missing = remember(project, revision) { engine?.missing(project).orEmpty() }
     var selected by remember { mutableStateOf<String?>(null) }
     var zoom by remember { mutableFloatStateOf(60f) }
     val clip = selected?.let { project.clip(it) }
@@ -92,10 +103,13 @@ fun EditorScreen(
             onImport(main?.id ?: editor.addTrack(TrackKind.VIDEO), main?.clips?.maxOfOrNull { it.endUs } ?: 0L)
         },
         hasClip = clip != null,
+        export = engine?.let { e -> { e.startExport(project) } },
+        togglePlay = engine?.let { togglePlay },
+        playing = playing,
     )
 
     val timeline = @Composable { mod: Modifier ->
-        Timeline(project, playhead, { playhead = it }, selected, { selected = it },
+        Timeline(project, playhead, setPlayhead, selected, { selected = it },
             { id, start, track -> editor.moveClip(id, start, track) }, zoom, mod)
     }
 
@@ -105,11 +119,12 @@ fun EditorScreen(
             TopBar(project, logo, live, peers.isNotEmpty(), wide, actions, onBack)
             if (wide) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
-                    Preview(project, playhead, Modifier.weight(1f).fillMaxHeight().padding(20.dp))
+                    Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp))
                     Inspector(clip, project, editor, Modifier.width(300.dp).fillMaxHeight())
                 }
                 Column(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(horizontal = 16.dp, vertical = 10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PlayButton(actions)
                         EditTools(actions)
                         Grow()
                         Text(formatTime(playhead, withFrames = true, fps = project.canvas.fps) + " / " + formatTime(project.durationUs),
@@ -120,9 +135,11 @@ fun EditorScreen(
                     timeline(Modifier.padding(top = 6.dp))
                 }
             } else {
-                Preview(project, playhead, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp))
+                Preview(project, playhead, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp))
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(formatTime(playhead) + " / " + formatTime(project.durationUs), color = Mist, fontSize = 12.sp)
+                    Grow()
+                    PlayButton(actions)
                     Grow()
                     TextButton(onClick = actions.undo, enabled = actions.canUndo) { Text("Undo") }
                     TextButton(onClick = actions.redo, enabled = actions.canRedo) { Text("Redo") }
@@ -133,6 +150,57 @@ fun EditorScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) { EditTools(actions) }
             }
         }
+        val ex = exportState
+        if (ex != null && engine != null) ExportSheet(ex, engine, Modifier.align(Alignment.Center))
+    }
+}
+
+@Composable
+private fun PlayButton(a: EditActions) {
+    val toggle = a.togglePlay ?: return
+    androidx.compose.material3.Button(
+        onClick = toggle, shape = androidx.compose.foundation.shape.CircleShape,
+        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Snow, contentColor = Night),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp), modifier = Modifier.size(44.dp),
+    ) {
+        androidx.compose.foundation.Canvas(Modifier.size(16.dp)) {
+            if (a.playing) {
+                val w = size.width * 0.3f
+                drawRect(Night, androidx.compose.ui.geometry.Offset(size.width * 0.12f, 0f), androidx.compose.ui.geometry.Size(w, size.height))
+                drawRect(Night, androidx.compose.ui.geometry.Offset(size.width * 0.58f, 0f), androidx.compose.ui.geometry.Size(w, size.height))
+            } else {
+                drawPath(androidx.compose.ui.graphics.Path().apply {
+                    moveTo(size.width * 0.18f, 0f); lineTo(size.width, size.height / 2); lineTo(size.width * 0.18f, size.height); close()
+                }, Night)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportSheet(s: ExportState, engine: MediaEngine, modifier: Modifier) {
+    Column(
+        modifier.width(380.dp).clip(RoundedCornerShape(16.dp)).background(NightRaised).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(when { s.error != null -> "Can't export yet"; s.running -> "Exporting"; else -> "Exported" },
+            fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        when {
+            s.error != null -> Text(s.error, color = Mist, fontSize = 14.sp)
+            s.running -> {
+                androidx.compose.material3.LinearProgressIndicator(progress = { s.progress }, color = Ember, trackColor = NightCard,
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)))
+                Text("${(s.progress * 100).toInt()}% · ${s.message}", color = Mist, fontSize = 13.sp)
+            }
+            else -> Text(s.outputPath.orEmpty(), color = Mist, fontSize = 13.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (s.running) QuietButton("Cancel", { engine.cancelExport() })
+            else {
+                s.outputPath?.let { path -> EmberButton("Show file", { engine.reveal(path) }) }
+                QuietButton("Close", { engine.dismissExport() })
+            }
+        }
     }
 }
 
@@ -140,6 +208,7 @@ private class EditActions(
     val canUndo: Boolean, val canRedo: Boolean, val undo: () -> Unit, val redo: () -> Unit,
     val split: () -> Unit, val delete: () -> Unit, val duplicate: () -> Unit,
     val addText: () -> Unit, val import: () -> Unit, val hasClip: Boolean,
+    val export: (() -> Unit)?, val togglePlay: (() -> Unit)?, val playing: Boolean,
 )
 
 @Composable
@@ -162,7 +231,7 @@ private fun TopBar(project: Project, logo: Painter, live: String, connected: Boo
             QuietButton("Undo", a.undo, a.canUndo)
             QuietButton("Redo", a.redo, a.canRedo)
         }
-        EmberButton("Export", onClick = {}, enabled = false) // Export arrives with the render engine (roadmap phase 3)
+        EmberButton("Export", onClick = { a.export?.invoke() }, enabled = a.export != null)
     }
 }
 
@@ -175,25 +244,33 @@ private fun EditTools(a: EditActions) {
     QuietButton("Delete", a.delete, a.hasClip)
 }
 
-/** Placeholder renderer until the GPU engine lands: shows what is under the playhead, with text overlays. */
+/** The canvas: the platform engine's real frame, text overlays (unless the engine burns them in), and download notices. */
 @Composable
-private fun Preview(project: Project, playheadUs: Long, modifier: Modifier) {
-    val visual = project.tracks.filter { it.kind == TrackKind.VIDEO || it.kind == TrackKind.OVERLAY }
-        .flatMap { it.clips }.lastOrNull { playheadUs in it }
+private fun Preview(
+    project: Project, playheadUs: Long, engine: MediaEngine?, missing: List<com.editforge.core.model.Media>,
+    transfers: Map<String, com.editforge.core.sync.Transfer>, modifier: Modifier,
+) {
     val texts = project.tracks.filter { it.kind == TrackKind.TEXT }.flatMap { it.clips }.filter { playheadUs in it }
+    val hasVisual = com.editforge.core.model.RenderPlan.topVisualAt(project, playheadUs) != null
     Box(modifier, contentAlignment = Alignment.Center) {
         Box(
             Modifier.aspectRatio(project.canvas.width.toFloat() / project.canvas.height).clip(RoundedCornerShape(12.dp))
-                .background(if (visual != null) Brush.verticalGradient(listOf(Color(0xFF3B5A78), Color(0xFFE9A15C), Color(0xFF1D2620)))
-                else Brush.verticalGradient(listOf(NightCard, NightCard)))
-                .border(1.dp, Line, RoundedCornerShape(12.dp)),
+                .background(Color.Black).border(1.dp, Line, RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            if (visual == null) Text("Nothing at this point.\nAdd media to start.", color = Mist, textAlign = TextAlign.Center, fontSize = 13.sp)
-            else Text(visual.name, color = Snow.copy(alpha = 0.85f), fontSize = 13.sp, modifier = Modifier.align(Alignment.TopCenter).padding(10.dp))
-            texts.forEach { t ->
+            engine?.Frame(project, playheadUs, Modifier.fillMaxSize())
+            if (!hasVisual && texts.isEmpty()) Text("Nothing at this point.\nAdd media to start.", color = Mist, textAlign = TextAlign.Center, fontSize = 13.sp)
+            if (engine == null || !engine.drawsText) texts.forEach { t ->
                 Text(t.text.orEmpty(), color = Snow, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 48.dp, start = 12.dp, end = 12.dp))
+            }
+            if (missing.isNotEmpty()) {
+                val t = missing.firstNotNullOfOrNull { m -> m.sha256?.let { transfers[it] } }
+                val label = if (t != null && t.total > 0) "Getting ${t.name} from your other device · ${(t.received * 100 / t.total)}%"
+                else "${missing.size} file(s) are on your other device. Connect it to bring them here."
+                Text(label, color = Snow, fontSize = 12.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(8.dp).clip(RoundedCornerShape(8.dp))
+                        .background(Night.copy(alpha = 0.8f)).padding(horizontal = 10.dp, vertical = 6.dp))
             }
         }
     }

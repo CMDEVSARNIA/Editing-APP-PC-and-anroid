@@ -9,9 +9,10 @@ and your phone, and an edit on either one shows up on the other right away.
 Part of the Forge family with ClipForge and CarForge: same dark, ember-and-coral look and the same
 Kotlin toolchain.
 
-> **Status: 0.1, the foundation.** The project model, the live phone↔PC sync and the editor UI work
-> on both platforms. Real video playback, effects and export are **not built yet**: the preview
-> shows what is under the playhead as a placeholder. See [Roadmap](#roadmap).
+> **Status: 0.2, Phase 1 core.** Live phone↔PC sync, real video preview, H.264 export and media
+> transfer between devices work. Windows is tested end to end against real FFmpeg; the **Android
+> preview and export compile but have not yet run on a real phone** (see [Not yet](#not-yet-be-aware)).
+> Effects, transitions, captions and AI are later phases. See [Roadmap](#roadmap).
 
 ![Brand sheet](design/brand-sheet.png)
 
@@ -34,16 +35,33 @@ UI at phone size, the same composables the APK runs).
   relays between several phones, and a device that was offline catches up when it reconnects.
   Edits made on both sides at the same time merge: different fields both survive, and on the same
   field the later edit wins, identically on every device.
-- **Import:** Android photo picker / Windows file dialog. Duration is read from the file
-  (MediaMetadataRetriever on Android, `ffprobe` on Windows when installed).
+- **Import:** Android photo picker / Windows file dialog. Duration and size are read from the file.
+  The phone copies each pick into EditForge's own media folder, so it can be sent to the PC.
+- **Media transfer:** files are identified by their SHA-256. When a project uses a file a device
+  doesn't have, it is requested from whoever has it and streamed in 256 KB chunks. Downloads resume
+  after a dropped connection and are checked against the hash before use. The PC relays files between
+  phones and keeps a copy of everything, and the same file imported twice is stored once.
+- **Preview:** Windows renders the real frame under the playhead and plays with sound (FFmpeg). On
+  Android, Media3's `CompositionPlayer` plays the same project. Both follow one shared set of layer
+  rules (`RenderPlan`), so the two apps show the same thing.
+- **Export:** MP4 (H.264 + AAC) at the project's size and frame rate, with a progress bar and cancel.
+  Windows picks a hardware encoder when it can (NVENC, Quick Sync, AMF, Media Foundation) and saves to
+  `Videos\EditForge`. Android exports with Media3 `Transformer` to `Movies/EditForge`. Preview and
+  export use the same graph, so what plays is what exports. If any file is still on the other device,
+  export waits and says so.
 
 ### Not yet (be aware)
 
-- **Media files don't travel yet.** The project syncs; a clip imported on the phone shows on the PC
-  by name and length, but the video file stays on the phone until media transfer lands (Phase 1).
-- No video decoding/preview, effects, transitions, captions, AI or export yet.
-- Sync is LAN-only and the connection is not encrypted yet (the pairing code keeps strangers out, but
-  don't use it on untrusted networks). Pinned TLS with QR pairing is planned in Phase 1.
+- **Android preview/export have only been compiled and linted, not run.** This build machine has no
+  Android emulator. `CompositionPlayer` is still marked experimental in Media3 1.11, so expect fixes
+  after the first run on a phone.
+- **Overlays on Android:** the phone shows the top layer only. A letterboxed overlay hides the clip
+  under it instead of sitting on top of it as it does on Windows. Text is burned in on export, but
+  in the phone preview it is drawn by the UI.
+- **No proxies yet:** phones download every file of every project, full size.
+- No effects, transitions, filters, captions or AI yet (Phases 2–3).
+- Sync is LAN-only and **the connection is not encrypted** (the pairing code keeps strangers out, but
+  don't use it on untrusted networks). Pinned TLS with QR pairing is next.
 
 ## How it fits together
 
@@ -94,8 +112,8 @@ each on Android + Windows, with library licenses).
 
 | Phase | What | Size |
 |---|---|---|
-| **0 · Foundations** ✅ partly | Model, sync, editor UI, brand (done). Next: keyframes/effects/masks in the model, a shared render plan, an LGPL FFmpeg build, preview-engine spikes | 3–5 weeks |
-| **1 · MVP** | Real preview (Media3 on Android, FFmpeg + Skia on Windows), proxies, waveforms, fades, H.264 export, **media transfer between devices**, QR pairing + TLS | 2–3 months |
+| **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
+| **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
 | **2 · Creative** | Filters, LUTs, color tools, keyframes, masks, chroma key, blend modes, transitions, text styles/animations, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |

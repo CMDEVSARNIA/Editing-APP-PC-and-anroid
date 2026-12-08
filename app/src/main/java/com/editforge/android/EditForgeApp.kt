@@ -6,6 +6,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import com.editforge.core.FileOpStore
 import com.editforge.core.Workspace
+import com.editforge.core.media.MediaStore
 import com.editforge.core.sync.LanScanner
 import com.editforge.core.sync.Msg
 import com.editforge.core.sync.SyncHub
@@ -16,6 +17,8 @@ import java.util.UUID
 class EditForgeApp : Application() {
     lateinit var workspace: Workspace
     lateinit var hub: SyncHub
+    lateinit var media: MediaStore
+    lateinit var engine: AndroidMediaEngine
     val scanner = LanScanner()
     private var multicastLock: WifiManager.MulticastLock? = null
     private val prefs by lazy { getSharedPreferences("editforge", Context.MODE_PRIVATE) }
@@ -26,7 +29,9 @@ class EditForgeApp : Application() {
             prefs.edit().putString("deviceId", it).apply()
         }
         workspace = Workspace(deviceId, FileOpStore(File(filesDir, "projects")))
-        hub = SyncHub(workspace, deviceName(), code = "")
+        media = MediaStore(File(filesDir, "media"))
+        hub = SyncHub(workspace, deviceName(), code = "", media = media)
+        engine = AndroidMediaEngine(this, media)
         // Reconnect to the last PC automatically.
         val host = prefs.getString("host", null)
         val code = prefs.getString("code", null)

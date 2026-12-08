@@ -2,6 +2,9 @@ package com.editforge.desktop
 
 import com.editforge.core.FileOpStore
 import com.editforge.core.Workspace
+import com.editforge.core.media.MediaStore
+import com.editforge.desktop.media.DesktopMediaEngine
+import com.editforge.desktop.media.Ffmpeg
 import com.editforge.core.model.MediaKind
 import com.editforge.core.sync.LanBeacon
 import com.editforge.core.sync.Msg
@@ -41,14 +44,20 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
     val pairCode: String = setting("pairCode") { "%06d".format(Random.nextInt(0, 1_000_000)) }
 
     val workspace = Workspace(deviceId, FileOpStore(File(dir, "projects")))
-    val hub = SyncHub(workspace, deviceName, pairCode)
+    val media = MediaStore(File(dir, "media"))
+    val hub = SyncHub(workspace, deviceName, pairCode, media)
+    val ffmpeg: Ffmpeg? = Ffmpeg.locate()
+    /** Preview and export; null when FFmpeg isn't installed (the editor then shows no frames). */
+    val engine: DesktopMediaEngine? = ffmpeg?.let {
+        DesktopMediaEngine(it, media, File(System.getProperty("user.home"), "Videos${File.separator}EditForge"))
+    }
     val port: Int = if (listen) runCatching { hub.listen(Msg.DEFAULT_PORT) }.getOrElse { hub.listen(0) } else 0
     private val beacon = LanBeacon(deviceId, deviceName, port).also { if (listen) it.start() }
 
     fun addresses(): List<String> = localIpv4Addresses()
 
-    /** Adds a file to the project's main track. Duration comes from ffprobe when it's installed. */
-    fun import(projectId: String, trackId: String, atUs: Long, file: File) {
+    /** Adds a file to the timeline. The file stays where it is; phones fetch it by content hash. */
+    fun import(projectId: String, trackId: String, atUs: Long, file: File): Long {
         val e = workspace.editor(projectId)
         val ext = file.extension.lowercase()
         val kind = when (ext) {
@@ -56,18 +65,16 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
             in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp") -> MediaKind.IMAGE
             else -> MediaKind.VIDEO
         }
-        val durationUs = if (kind == MediaKind.IMAGE) 3_000_000 else probeDurationUs(file) ?: 5_000_000
-        val media = e.addMedia(file.name, kind, durationUs)
-        e.addClip(trackId, atUs, durationUs, mediaId = media, name = file.nameWithoutExtension)
+        val probe = runCatching { ffmpeg?.probe(file) }.getOrNull()
+        val durationUs = if (kind == MediaKind.IMAGE) 3_000_000 else probe?.durationUs?.takeIf { it > 0 } ?: 5_000_000
+        val sha = media.register(file)
+        val m = e.addMedia(file.name, kind, durationUs, probe?.width ?: 0, probe?.height ?: 0, sha, file.length(), ext)
+        // Audio files go on an audio track; everything else where it was asked.
+        val track = if (kind == MediaKind.AUDIO) e.snapshot().tracks.firstOrNull { it.kind == com.editforge.core.model.TrackKind.AUDIO }?.id
+            ?: e.addTrack(com.editforge.core.model.TrackKind.AUDIO) else trackId
+        e.addClip(track, atUs, durationUs, mediaId = m, name = file.nameWithoutExtension)
+        return durationUs
     }
-
-    private fun probeDurationUs(file: File): Long? = runCatching {
-        val p = ProcessBuilder("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file.absolutePath)
-            .redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().readText().trim()
-        p.waitFor()
-        (out.toDouble() * 1_000_000).toLong()
-    }.getOrNull()
 
     private fun setting(key: String, default: () -> String): String =
         settings.getProperty(key) ?: default().also {
@@ -77,6 +84,7 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
         }
 
     override fun close() {
+        engine?.close()
         beacon.close()
         hub.close()
     }
