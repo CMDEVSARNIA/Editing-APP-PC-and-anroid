@@ -84,18 +84,24 @@ class DesktopMediaEngine(
 
     private fun fileOf(m: Media): File? = m.sha256?.let { media.file(it) }
 
-    private fun graph(p: Project, from: Long, to: Long, w: Int, h: Int, dir: File = work) =
-        RenderGraph(p, ff::filterScript, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font)
+    private fun graph(p: Project, from: Long, to: Long, w: Int, h: Int, dir: File = work, feeds: LayerFeeds? = null) =
+        RenderGraph(p, ff::filterScript, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font,
+            feed = { f -> (feeds ?: error("no layer feeds for this render")).open(f) })
 
     private fun previewSize(p: Project) = RenderGraph.fit(p.canvas.width, p.canvas.height, 960, 540)
 
     /** One composited frame at [t], at preview size, as BGRA. Exposed for tests. */
     fun renderFrameBgra(p: Project, t: Long): Pair<Pair<Int, Int>, ByteArray> {
         val (w, h) = previewSize(p)
-        val g = graph(p, t, t + 1_000_000L / p.canvas.fps, w, h)
-        val bytes = ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error") + g.build(audio = false) +
-            listOf("-map", "[vout]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 60, work)
-        return (w to h) to bytes
+        LayerFeeds(ff, work).use { feeds ->
+            val g = graph(p, t, t + 1_000_000L / p.canvas.fps, w, h, feeds = feeds)
+            val bytes = try {
+                ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error") + g.build(audio = false) +
+                    listOf("-map", "[vout]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 60, work)
+            } catch (e: FfmpegException) { feeds.check(); throw e } // a failed layer is the likelier cause
+            feeds.check()
+            return (w to h) to bytes
+        }
     }
 
     override val frames = FrameSource { m, fromUs, toUs, fps, w, h, onFrame ->
@@ -161,8 +167,11 @@ class DesktopMediaEngine(
         val (w, h) = previewSize(p)
         val end = p.durationUs
         val fps = p.canvas.fps
-        val video = ff.start(graph(p, start, end, w, h).build(audio = false) +
-            listOf("-map", "[vout]", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), work)
+        val feeds = LayerFeeds(ff, work)
+        val video = try {
+            ff.start(graph(p, start, end, w, h, feeds = feeds).build(audio = false) +
+                listOf("-map", "[vout]", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), work)
+        } catch (e: Exception) { feeds.close(); throw e }
         val audio = AudioOut.open(ff, graph(p, start, end, w, h).build(video = false) +
             listOf("-map", "[aout]", "-f", "s16le", "-ac", "2", "-ar", "48000", "-"), work)
         val t0 = System.nanoTime()
@@ -185,6 +194,8 @@ class DesktopMediaEngine(
         } finally {
             video.destroyForcibly()
             audio?.close()
+            feeds.error()?.let { _problem.value = "Playback: $it" }
+            feeds.close()
             if (_playing.value) { _playing.value = false; _position.value = end }
         }
     }
@@ -205,8 +216,9 @@ class DesktopMediaEngine(
         _export.value = ExportState(0f, "Starting…")
         scope.launch {
             val job = Files.createTempDirectory(work.toPath(), "export").toFile()
-            font.copyTo(File(job, font.name), overwrite = true)
-            val g = graph(project, 0, project.durationUs, project.canvas.width / 2 * 2, project.canvas.height / 2 * 2, job)
+            for (f in com.editforge.core.model.TextFont.entries) File(work, f.file).copyTo(File(job, f.file), overwrite = true)
+            val feeds = LayerFeeds(ff, job)
+            val g = graph(project, 0, project.durationUs, project.canvas.width / 2 * 2, project.canvas.height / 2 * 2, job, feeds)
             val enc = ff.h264Encoder
             val args = g.build() + listOf("-map", "[vout]", "-map", "[aout]",
                 "-c:v", enc, "-b:v", if (project.canvas.height * project.canvas.width > 2_100_000) "24M" else "12M",
@@ -222,8 +234,12 @@ class DesktopMediaEngine(
                 }
             }
             val code = p.waitFor()
+            val layerError = feeds.error()
+            feeds.close()
             exportProcess = null
             _export.value = when {
+                code == 0 && target.isFile && layerError != null -> ExportState(0f, "", error = "Export failed: $layerError", running = false)
+                    .also { target.delete() }
                 code == 0 && target.isFile -> ExportState(1f, "Saved", outputPath = target.path, running = false)
                 _export.value?.message == "Cancelled" -> null
                 else -> ExportState(0f, "", error = "Export failed: " + log.readText().lines().lastOrNull { it.isNotBlank() }.orEmpty(), running = false)

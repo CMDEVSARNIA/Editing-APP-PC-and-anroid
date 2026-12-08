@@ -42,3 +42,12 @@ class FfmpegInstallerTest {
         } finally { dir.deleteRecursively() }
     }
 }
+
+class LgplFilterTest {
+    @Test fun spotsGplFiltersButNotLookAlikes() {
+        assertEquals(listOf("perspective"), Ffmpeg.gplFiltersIn("[0:v]scale=2:2,perspective=x0=1:sense=destination[v]"))
+        assertEquals(listOf("eq", "boxblur"), Ffmpeg.gplFiltersIn("[a]eq=contrast=2[b];\n[b]boxblur=2,null[c]"))
+        // geq, eq() inside expressions, file names and option values are fine.
+        assertEquals(emptyList<String>(), Ffmpeg.gplFiltersIn("geq=lum='if(eq(X,0),255,0)',gblur=sigma=2,drawtext=textfile=pp.txt,lut3d=file=look.cube"))
+    }
+}

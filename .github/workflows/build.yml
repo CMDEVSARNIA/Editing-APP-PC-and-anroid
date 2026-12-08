@@ -106,6 +106,11 @@ jobs:
         with: { name: windows-test-report, path: desktop/build/reports/tests }
       - name: Build the installers
         run: ./gradlew --no-daemon -Peditforge.desktopOnly=true :desktop:packageExe :desktop:packageMsi
+      - name: Check FFmpeg is inside the app
+        run: |
+          find desktop/build/compose/binaries/main/app -iname ffmpeg.exe | grep . \
+            || { echo "::error::ffmpeg.exe is missing from the packaged app"; exit 1; }
+          find desktop/build/compose/binaries/main/app -iname ffprobe.exe | grep .
       - name: Name the installers
         id: win
         run: |

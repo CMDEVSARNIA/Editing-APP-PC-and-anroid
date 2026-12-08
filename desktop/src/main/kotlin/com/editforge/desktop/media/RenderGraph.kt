@@ -46,6 +46,8 @@ class RenderGraph(
     private val fps: Int,
     private val workDir: File,
     private val fontFile: File,
+    /** Starts a moved/pinned layer (warped outside FFmpeg, see [LayerFeed]); returns the URL to read it from. */
+    private val feed: (LayerFeed) -> String = { error("this render has no layer feeds") },
 ) {
     val durationUs: Long get() = (toUs - fromUs).coerceAtLeast(1)
 
@@ -64,16 +66,18 @@ class RenderGraph(
 
     private data class Input(val index: Int, val clip: Clip, val media: Media, val file: File, val offUs: Long, val lenUs: Long)
 
+    /** The input arguments reading [clip]'s part of this range from [file]. */
+    private fun inputArgs(clip: Clip, media: Media, file: File): List<String> {
+        val segStart = maxOf(clip.startUs, fromUs)
+        val len = minOf(clip.endUs, toUs) - segStart
+        return if (media.kind == MediaKind.IMAGE) listOf("-loop", "1", "-framerate", fps.toString(), "-t", s(len), "-i", file.path)
+        else listOf("-ss", s(RenderPlan.sourceTimeUs(clip, segStart)), "-t", s((len * clip.speed).toLong()), "-i", file.path)
+    }
+
     private fun addInput(clip: Clip, media: Media, file: File): Input {
         val segStart = maxOf(clip.startUs, fromUs)
-        val segEnd = minOf(clip.endUs, toUs)
-        val len = segEnd - segStart
-        if (media.kind == MediaKind.IMAGE) {
-            inputs += listOf("-loop", "1", "-framerate", fps.toString(), "-t", s(len), "-i", file.path)
-        } else {
-            inputs += listOf("-ss", s(RenderPlan.sourceTimeUs(clip, segStart)), "-t", s((len * clip.speed).toLong()), "-i", file.path)
-        }
-        return Input(inputCount++, clip, media, file, segStart - fromUs, len)
+        inputs += inputArgs(clip, media, file)
+        return Input(inputCount++, clip, media, file, segStart - fromUs, minOf(clip.endUs, toUs) - segStart)
     }
 
     /** ffmpeg arguments for the inputs and filter graph; outputs are labelled [vout] and [aout]. */
@@ -94,6 +98,7 @@ class RenderGraph(
                 val cam = layer.clip.camera?.takeIf { media.kind == MediaKind.VIDEO && media.width > 0 && media.height > 0 }
                 val end = (inp.offUs + inp.lenUs) / 1_000_000.0
                 val retime = "setpts=(PTS-STARTPTS)/${f(speed)}+${f(off)}/TB,"
+                val rect = if (layer.clip.placed) LayerGeometry.baseRect(project, layer.clip, width, height) ?: return@forEachIndexed else null
                 // Canvas fill behind a main-track clip (colour, the clip blurred, or a picture).
                 var src = "[${inp.index}:v]"
                 background(project.backgroundOf(layer.clip), i, inp, retime)?.let { bg ->
@@ -101,9 +106,10 @@ class RenderGraph(
                     filters += "[$last][bg$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[b$i]"
                     last = "b$i"
                 }
-                if (layer.clip.placed) {
-                    val rect = LayerGeometry.baseRect(project, layer.clip, width, height) ?: return@forEachIndexed
-                    filters += src + chroma(layer.clip) + placed(layer.clip, rect, inp.offUs, inp.lenUs, retime) + "[v$i]"
+                if (rect != null) {
+                    // The layer is decoded again by its own ffmpeg (see LayerFeed); this copy isn't needed.
+                    if (src != "[${inp.index}:v]") filters += "${src}nullsink"
+                    placed(inputArgs(layer.clip, media, file), "[0:v]" + chroma(layer.clip), layer.clip, rect, inp.offUs, inp.lenUs, retime, "v$i")
                     filters += "[$last][v$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
                 } else {
                     // Chroma key and camera work in source time (t = 0 at the segment's first source frame), before retiming.
@@ -138,9 +144,8 @@ class RenderGraph(
                     // Text as its own transparent layer, so it can be moved, pinned or attached like footage.
                     val (bw, bh) = LayerGeometry.textBoxSize(text, width, height, st)
                     val rect = LayerGeometry.baseRect(project, clip, width, height) ?: return@forEachIndexed
-                    filters += "color=c=black@0:s=${bw}x$bh:r=$fps:d=${s(segEnd - segStart)},format=yuva420p," +
-                        draw + "x=${x("w")}:y=(h-text_h)/2," +
-                        placed(clip, rect, segStart - fromUs, segEnd - segStart, "setpts=PTS-STARTPTS+${f(a)}/TB,") + "[tl$i]"
+                    placed(emptyList(), "color=c=black@0:s=${bw}x$bh:r=$fps:d=${s(segEnd - segStart)},format=yuva420p," +
+                        draw + "x=${x("w")}:y=(h-text_h)/2,", clip, rect, segStart - fromUs, segEnd - segStart, "setpts=PTS-STARTPTS+${f(a)}/TB,", "tl$i")
                     filters += "[$last][tl$i]overlay=0:0:eof_action=pass:enable='between(t,${f(a)},${f(b)})'[t$i]"
                 } else {
                     val margin = (width * 0.05).roundToInt()
@@ -185,31 +190,23 @@ class RenderGraph(
     }
 
     /**
-     * A placed layer (moved, pinned or attached): the picture, with a transparent 2 px border so
-     * edges don't smear, stretched to the canvas and then warped so its corners land on
-     * [LayerGeometry.corners] for every frame. [offUs]/[lenUs] are the layer's place in this render.
+     * A placed layer (moved, pinned or attached), as [label]. Its own ffmpeg ([feedInputs], then
+     * [head]) styles it: the picture at its on-canvas size, look, speed, opacity, with a transparent
+     * 2 px border so edges stay smooth. EditForge then warps each frame so its corners land on
+     * [LayerGeometry.corners] (see [LayerFeed]), and this graph reads the result as an input.
+     * [offUs]/[lenUs] are the layer's place in this render.
      */
-    private fun placed(clip: Clip, rect: List<Pt>, offUs: Long, lenUs: Long, retime: String): String {
+    private fun placed(feedInputs: List<String>, head: String, clip: Clip, rect: List<Pt>, offUs: Long, lenUs: Long, retime: String, label: String) {
         val cw = evenAtLeast2(hypot(rect[1].x - rect[0].x, rect[1].y - rect[0].y))
         val ch = evenAtLeast2(hypot(rect[3].x - rect[0].x, rect[3].y - rect[0].y))
-        val mu = 2.0 / cw; val mv = 2.0 / ch
-        val keys = (0..(lenUs / LAYER_STEP_US).toInt() + 1).map { minOf(it * LAYER_STEP_US, lenUs) }.distinct().map { dt ->
-            val c = LayerGeometry.corners(project, clip, (fromUs + offUs + dt).coerceAtMost(clip.endUs - 1), width, height)!!
-            val hm = Homography.fromQuads(UNIT_SQUARE, c)
-            // Where the padded frame's corners go, in perspective's order: TL, TR, BL, BR.
-            dt to listOf(Pt(-mu, -mv), Pt(1 + mu, -mv), Pt(-mu, 1 + mv), Pt(1 + mu, 1 + mv)).map(hm::apply)
-        }
-        val tVar = "(${f(offUs / 1_000_000.0)}+in/$fps)"
-        fun path(corner: Int, x: Boolean) = piecewise(keys.map { (dt, c) -> (offUs + dt) / 1_000_000.0 to if (x) c[corner].x else c[corner].y },
-            variable = tVar, maxKeys = 600, tolerance = 0.2)
-        val persp = (0 until 4).joinToString(":") { k -> "x$k='${path(k, true)}':y$k='${path(k, false)}'" }
+        val keys = (0..(lenUs / LAYER_STEP_US).toInt() + 1).map { minOf(it * LAYER_STEP_US, lenUs) }.distinct()
         // Opacity, on the small frame after retiming (timestamps are timeline time): fixed → scale alpha
         // once; animated (keyframes, fades) → sendcmd sets the alpha gain on every frame, from the same
         // curve Android evaluates per frame. One value per frame, not a per-pixel expression.
         val alpha = when {
             clip.opacityAnimated -> {
                 val tag = "op${Integer.toHexString(clip.id.hashCode())}${offUs}"
-                val cmds = keys.joinToString("\n") { (dt, _) ->
+                val cmds = keys.joinToString("\n") { dt ->
                     "${f((offUs + dt) / 1_000_000.0)} colorchannelmixer@$tag aa ${f(clip.opacityAt((fromUs + offUs + dt).coerceAtMost(clip.endUs - 1)))};"
                 }
                 val file = File(workDir, "$tag-${Integer.toHexString(cmds.hashCode())}.cmd").apply { if (!isFile) writeText(cmds) }
@@ -218,9 +215,21 @@ class RenderGraph(
             clip.opacityAt(clip.startUs) < 0.999 -> "colorchannelmixer=aa=${f(clip.opacityAt(clip.startUs))},format=yuva420p,"
             else -> ""
         }
-        return "scale=$cw:$ch,format=yuva420p," + look(clip, cw, ch, offUs) + retime + "fps=$fps," + alpha +
-            "pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
-            "perspective=$persp:sense=destination:eval=frame"
+        val chain = head + "scale=$cw:$ch,format=yuva420p," + look(clip, cw, ch, offUs) + retime + "fps=$fps," + alpha +
+            "pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,setsar=1,format=rgba,setpts=PTS-STARTPTS[out]"
+        val script = File(workDir, "feed-${Integer.toHexString(chain.hashCode())}-${chain.length}.txt").apply { if (!isFile) writeText(chain) }
+        // Source pixels → the unit square (the picture inside the border) → the layer's corners on the canvas.
+        val toUnit = Homography(doubleArrayOf(1.0 / cw, 0.0, -2.0 / cw, 0.0, 1.0 / ch, -2.0 / ch, 0.0, 0.0, 1.0))
+        val url = feed(LayerFeed(
+            args = feedInputs + scriptArgs(script.name) + listOf("-map", "[out]", "-f", "rawvideo", "-pix_fmt", "rgba", "-"),
+            srcW = cw + 4, srcH = ch + 4, outW = width, outH = height,
+        ) { n ->
+            val at = (fromUs + offUs + n * 1_000_000L / fps).coerceAtMost(clip.endUs - 1)
+            val c = LayerGeometry.corners(project, clip, at, width, height) ?: rect
+            Homography.fromQuads(UNIT_SQUARE, c) * toUnit
+        })
+        inputs += listOf("-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "${width}x$height", "-framerate", "$fps", "-i", url)
+        filters += "[${inputCount++}:v]setpts=PTS-STARTPTS+${f(offUs / 1_000_000.0)}/TB,setsar=1[$label]"
     }
 
     /**

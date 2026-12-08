@@ -16,6 +16,7 @@ class Ffmpeg(val ffmpeg: File, val ffprobe: File) {
 
     /** Runs a short command; returns stdout. Throws with the last stderr line on failure. */
     fun run(tool: File, args: List<String>, timeoutS: Long = 120, dir: File? = null): ByteArray {
+        lgplGuard(args, dir)
         val p = ProcessBuilder(listOf(tool.path) + args).directory(dir).start()
         val err = StringBuffer()
         val errReader = Thread { err.append(String(p.errorStream.readBytes()).takeLast(1500)) }.apply { isDaemon = true; start() }
@@ -32,10 +33,10 @@ class Ffmpeg(val ffmpeg: File, val ffprobe: File) {
 
     /** A long-running ffmpeg whose stdout the caller streams (preview, export). */
     fun start(args: List<String>, dir: File? = null, stderrTo: File? = null): Process =
-        ProcessBuilder(listOf(ffmpeg.path, "-hide_banner", "-loglevel", "error", "-nostdin") + args)
+        lgplGuard(args, dir).let { _ -> ProcessBuilder(listOf(ffmpeg.path, "-hide_banner", "-loglevel", "error", "-nostdin") + args)
             .directory(dir)
             .redirectError(stderrTo?.let { ProcessBuilder.Redirect.to(it) } ?: ProcessBuilder.Redirect.DISCARD)
-            .start()
+            .start() }
 
     /** Duration (µs), width, height of a media file. Width and height are as shown (phone videos stored sideways are turned). */
     fun probe(file: File): Probe {
@@ -123,6 +124,33 @@ class Ffmpeg(val ffmpeg: File, val ffprobe: File) {
                 if (f.isFile && p.isFile) return Ffmpeg(f, p)
             }
             return null
+        }
+
+        /**
+         * Filters only in GPL builds of FFmpeg. The Windows app bundles an LGPL build, which lacks
+         * them, so using one breaks preview and export there while working on a GPL FFmpeg.
+         */
+        val GPL_FILTERS = listOf("blackframe", "boxblur", "colormatrix", "cover_rect", "cropdetect", "delogo", "eq", "find_rect",
+            "fspp", "histeq", "hqdn3d", "interlace", "kerndeint", "mcdeint", "mpdecimate", "nnedi", "owdenoise", "perspective",
+            "phase", "pp", "pp7", "pullup", "repeatfields", "sab", "smartblur", "spp", "stereo3d", "super2xsai", "tinterlace",
+            "uspp", "vaguedenoiser", "vidstabdetect", "vidstabtransform", "frei0r", "ocr", "zmq")
+        private val gplFilter = Regex("""(?:^|[\[\],;\s])(${GPL_FILTERS.joinToString("|")})(?=[=,;\[\s]|$)""")
+
+        /** The GPL filters a filter graph uses (empty = fine for the LGPL build). */
+        fun gplFiltersIn(graph: String): List<String> = gplFilter.findAll(graph).map { it.groupValues[1] }.distinct().toList()
+
+        /** Tests run with `editforge.lgplOnly`, so a GPL filter fails them on any FFmpeg, as it would on Windows. */
+        private fun lgplGuard(args: List<String>, dir: File?) {
+            if (System.getProperty("editforge.lgplOnly") != "true") return
+            val graphs = args.zipWithNext().mapNotNull { (k, v) ->
+                when (k) {
+                    "-vf", "-af", "-filter_complex", "-lavfi" -> v
+                    "-/filter_complex", "-filter_complex_script" -> File(v).let { if (it.isAbsolute) it else File(dir, v) }.takeIf { it.isFile }?.readText()
+                    else -> null
+                }
+            }
+            val bad = graphs.flatMap(::gplFiltersIn).distinct()
+            if (bad.isNotEmpty()) throw FfmpegException("GPL-only FFmpeg filter(s) ${bad.joinToString()}: the LGPL build EditForge ships doesn't have them")
         }
 
         fun secs(us: Long): String = String.format(Locale.US, "%.6f", us / 1_000_000.0)

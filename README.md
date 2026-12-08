@@ -122,9 +122,11 @@ UI at phone size, the same composables the APK runs).
   **Pin to surface** corner-pins it onto the surface (screen replacement, a keyed green-screen clip
   stuck to a wall, a logo on a moving sign), and the Position sliders then move it within the surface.
   **Follow motion** keeps the layer's own shape and moves, scales and turns it with the surface, which
-  is what you want for labels and callouts. Windows renders this with FFmpeg `perspective`; Android with
+  is what you want for labels and callouts. Windows warps each frame with Skia inside
+  EditForge (FFmpeg's own warp filter is GPL-only, and EditForge ships LGPL FFmpeg); Android uses
   a Media3 matrix per frame. Text is a real layer on both, so it can be pinned too.
-- **FFmpeg on Windows:** the installer from CI bundles it. If EditForge can't find it (a hand-built
+- **FFmpeg on Windows:** the installer from CI bundles an LGPL build (installers before 0.9.1 left it
+  out by mistake, so their viewer stayed blank). If EditForge can't find it (a hand-built
   copy, or a stale PATH), the viewer says so and **Get FFmpeg** downloads the LGPL Windows build
   (BtbN's, about 100 MB) into `%LOCALAPPDATA%\EditForge\ffmpeg`; preview, Play and Export then switch
   on without a restart. It also looks in the usual places installers use: winget, Chocolatey, Scoop,
@@ -247,7 +249,8 @@ each on Android + Windows, with library licenses).
 
 ### Known risks
 
-- **Licenses:** FFmpeg must stay an LGPL build (no x264/x265 or GPL filters); many popular models
+- **Licenses:** FFmpeg must stay an LGPL build (no x264/x265 or GPL filters; the desktop tests fail
+  on any GPL-only filter, whatever FFmpeg the test machine has); many popular models
   (some TTS, translation, matting, YOLO) are GPL/AGPL/non-commercial; bundled music needs a
   properly licensed library. Details in the research doc.
 - **Preview parity** between Android (Media3/OpenGL) and Windows (Skia) needs golden-frame tests.

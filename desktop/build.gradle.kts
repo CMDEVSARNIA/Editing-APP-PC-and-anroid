@@ -39,11 +39,16 @@ compose.desktop {
                 dirChooser = true
             }
             linux { iconFile.set(project.file("icons/editforge.png")) }
+            // CI downloads FFmpeg into appResources/windows-x64/ffmpeg; this puts it in the installer,
+            // where the app finds it through compose.application.resources.dir.
+            appResourcesRootDir.set(project.layout.projectDirectory.dir("appResources"))
         }
     }
 }
 
 tasks.test {
+    // Fail on FFmpeg filters the bundled LGPL build lacks, even when the FFmpeg here is a GPL build.
+    systemProperty("editforge.lgplOnly", "true")
     // ./gradlew :desktop:test -Peditforge.shots=/some/dir saves UI screenshots.
     providers.gradleProperty("editforge.shots").orNull?.let { systemProperty("editforge.shots", it) }
 }
