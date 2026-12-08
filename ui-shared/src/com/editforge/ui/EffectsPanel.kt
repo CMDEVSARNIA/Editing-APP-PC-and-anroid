@@ -256,7 +256,7 @@ fun EffectsInspector(state: EffectsState, project: Project, clip: Clip, playhead
         MediaEffects(state, project, clip, media, playhead, engine, editor, onSeek)
         SurfaceSection(state, project, clip, media, playhead, engine, editor, onSeek)
     }
-    if (clip.camera == null && (media != null || !clip.text.isNullOrBlank())) PlacementSection(project, clip, editor)
+    if (clip.camera == null && (media != null || !clip.text.isNullOrBlank())) PlacementSection(project, clip, editor, playhead, onSeek)
 }
 
 /** Track a surface in this clip's footage, and list the surfaces already tracked. */
@@ -306,15 +306,44 @@ private fun SurfaceSection(state: EffectsState, project: Project, clip: Clip, me
 /** Position / scale / rotation, and parenting to a tracked surface. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun PlacementSection(project: Project, clip: Clip, editor: Editor) {
+private fun PlacementSection(project: Project, clip: Clip, editor: Editor, playhead: Long, onSeek: (Long) -> Unit) {
     SectionLabel("Position")
-    val t = clip.transform
+    val inside = playhead in clip.startUs until clip.endUs
+    val at = playhead.coerceIn(clip.startUs, clip.endUs - 1)
+    val t = clip.transformAt(at)
+    val op = clip.opacityAt(at)
+    val kf = clip.keyframes
+    // With keyframes, every change is made at the playhead (adding a keyframe there), like CapCut.
+    val set = { nt: Transform, no: Double -> editor.setPlacementAt(clip.id, at, nt, no) }
+    if (kf != null) Text(if (inside) "Animated: changes go into the keyframe at the playhead." else "Move the playhead over the clip to change its keyframes.",
+        color = Mist, fontSize = 12.sp)
     val pinned = clip.attach?.let { it.mode == AttachMode.PIN && project.tracker(it.trackerId) != null } == true
-    KeySlider(if (pinned) "Across the surface" else "Left / right", t.dx, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { editor.setTransform(clip.id, t.copy(dx = it)) }
-    KeySlider(if (pinned) "Up / down the surface" else "Up / down", t.dy, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { editor.setTransform(clip.id, t.copy(dy = it)) }
-    KeySlider("Scale", t.scale, 0.1..3.0, format = { "${(it * 100).toInt()}%" }) { editor.setTransform(clip.id, t.copy(scale = it)) }
-    KeySlider("Rotation", t.rotation, -180.0..180.0, format = { "${it.toInt()}°" }) { editor.setTransform(clip.id, t.copy(rotation = it)) }
-    if (t != Transform.NONE) QuietButton("Reset position", { editor.setTransform(clip.id, Transform.NONE) })
+    KeySlider(if (pinned) "Across the surface" else "Left / right", t.dx, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { set(t.copy(dx = it), op) }
+    KeySlider(if (pinned) "Up / down the surface" else "Up / down", t.dy, -1.0..1.0, format = { "%+.0f%%".format(it * 100) }) { set(t.copy(dy = it), op) }
+    KeySlider("Scale", t.scale, 0.1..3.0, format = { "${(it * 100).toInt()}%" }) { set(t.copy(scale = it), op) }
+    KeySlider("Rotation", t.rotation, -180.0..180.0, format = { "${it.toInt()}°" }) { set(t.copy(rotation = it), op) }
+    KeySlider("Opacity", op, 0.0..1.0) { set(t, it) }
+    if (t != Transform.NONE || op < 1.0) QuietButton("Reset position", { set(Transform.NONE, 1.0) })
+
+    // ---- Keyframes
+    SectionLabel("Keyframes")
+    val here = kf?.near(at - clip.startUs)
+    val visible = kf?.within(clip.durationUs).orEmpty()
+    val offsets = visible.map { clip.startUs + it.offsetUs }
+    val prev = offsets.lastOrNull { it < playhead - 16_000 }
+    val next = offsets.firstOrNull { it > playhead + 16_000 }
+    Text(when (visible.size) { 0 -> "Add a keyframe, move the playhead, change something: it animates."; 1 -> "1 keyframe"; else -> "${visible.size} keyframes" },
+        color = Mist, fontSize = 12.sp)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        QuietButton("‹ Prev", { prev?.let(onSeek) }, enabled = prev != null)
+        if (here == null) QuietButton("◆ Add keyframe", { editor.addKeyframe(clip.id, at) }, enabled = inside)
+        else QuietButton("◇ Remove keyframe", { editor.removeKeyframe(clip.id, at) })
+        QuietButton("Next ›", { next?.let(onSeek) }, enabled = next != null)
+    }
+    if (kf != null && visible.size > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(kf.smooth, { editor.setKeyframesSmooth(clip.id, true) }, label = { Text("Ease in and out") }, colors = chipColors)
+        FilterChip(!kf.smooth, { editor.setKeyframesSmooth(clip.id, false) }, label = { Text("Linear") }, colors = chipColors)
+    }
 
     val options = project.trackers.filter { it.clipId != clip.id }
     if (options.isEmpty()) return

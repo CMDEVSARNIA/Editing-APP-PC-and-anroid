@@ -98,6 +98,8 @@ class Editor internal constructor(
                 transform = Transform(f.double("tx") ?: 0.0, f.double("ty") ?: 0.0, f.double("ts") ?: 1.0, f.double("tr") ?: 0.0),
                 attach = f.str("parent")?.let { Attachment(it, enumOr(f.str("attach"), AttachMode.PIN)) },
                 background = Background.decode(f.str("bg")),
+                opacity = (f.double("op") ?: 1.0).coerceIn(0.0, 1.0),
+                keyframes = Keyframes.decode(f.str("kf"), smooth = !f.bool("kfLinear")),
             )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
@@ -260,6 +262,10 @@ class Editor internal constructor(
 
     fun trimClip(clipId: String, startUs: Long, inUs: Long, durationUs: Long) = edit("Trim clip") {
         require(durationUs > 0) { "durationUs must be > 0" }
+        // Keyframes stay on the same frames of footage when the start is trimmed (those now outside are kept, unseen).
+        snapshot().clip(clipId)?.let { c ->
+            c.keyframes?.let { kf -> putKeyframes(clipId, kf.shifted(c.startUs - startUs.coerceAtLeast(0))) }
+        }
         put("clip:$clipId", "start", startUs.coerceAtLeast(0))
         put("clip:$clipId", "in", inUs.coerceAtLeast(0))
         put("clip:$clipId", "dur", durationUs)
@@ -277,6 +283,11 @@ class Editor internal constructor(
         put(k, "dur", clip.durationUs - leftDur); put(k, "speed", clip.speed); put(k, "volume", clip.volume)
         if (clip.text != null) put(k, "text", clip.text)
         copyLook(clipId, k)
+        clip.keyframes?.let { kf ->
+            // Keyframes outside a half are kept (never shown): cutting an eased curve and
+            // re-easing it would change the motion.
+            putKeyframes(id, kf.shifted(-leftDur))
+        }
         put("clip:$clipId", "dur", leftDur)
         id
     }
@@ -330,11 +341,53 @@ class Editor internal constructor(
     }
 
     /** Moves, scales or turns a layer (relative to its default spot, or within its surface when pinned). */
-    fun setTransform(clipId: String, t: Transform) = edit("Transform") {
+    fun setOpacity(clipId: String, opacity: Double) = edit("Opacity") { put("clip:$clipId", "op", opacity.coerceIn(0.0, 1.0)) }
+
+    /**
+     * The inspector's Position/Opacity controls at the playhead [atUs]: without keyframes they set
+     * the clip's fixed values; once a clip is animated they set (or add) the keyframe at the playhead,
+     * like CapCut.
+     */
+    fun setPlacementAt(clipId: String, atUs: Long, t: Transform, opacity: Double) = edit("Position") {
+        val c = snapshot().clip(clipId) ?: return@edit
+        val kf = c.keyframes
+        if (kf == null) { writeTransform(clipId, t); put("clip:$clipId", "op", opacity.coerceIn(0.0, 1.0)) }
+        else putKeyframes(clipId, kf.upsert(Keyframe((atUs - c.startUs).coerceIn(0, c.durationUs), clamp(t), opacity.coerceIn(0.0, 1.0))))
+    }
+
+    /** Adds a keyframe at [atUs] holding what is shown there now. The first one starts the animation. */
+    fun addKeyframe(clipId: String, atUs: Long) = edit("Add keyframe") {
+        val c = snapshot().clip(clipId) ?: return@edit
+        val k = Keyframe((atUs - c.startUs).coerceIn(0, c.durationUs), c.transformAt(atUs), c.opacityAt(atUs))
+        putKeyframes(clipId, (c.keyframes ?: Keyframes(emptyList())).upsert(k))
+    }
+
+    /** Removes the keyframe at [atUs]; removing the last one leaves the clip as it was there. */
+    fun removeKeyframe(clipId: String, atUs: Long) = edit("Remove keyframe") {
+        val c = snapshot().clip(clipId) ?: return@edit
+        val kf = c.keyframes ?: return@edit
+        val rest = kf.remove(atUs - c.startUs)
+        if (rest.isEmpty) {
+            writeTransform(clipId, c.transformAt(atUs)); put("clip:$clipId", "op", c.opacityAt(atUs))
+            put("clip:$clipId", "kf", JsonNull)
+        } else putKeyframes(clipId, rest)
+    }
+
+    /** Eased (default) or linear motion between keyframes. */
+    fun setKeyframesSmooth(clipId: String, smooth: Boolean) = edit("Keyframe easing") { put("clip:$clipId", "kfLinear", !smooth) }
+
+    /** Part of the caller's edit (one undo step). */
+    private fun Tx.putKeyframes(clipId: String, kf: Keyframes) = put("clip:$clipId", "kf", if (kf.isEmpty) null else kf.encode())
+
+    private fun Tx.writeTransform(clipId: String, t: Transform) {
         val k = "clip:$clipId"
         put(k, "tx", t.dx.coerceIn(-2.0, 2.0)); put(k, "ty", t.dy.coerceIn(-2.0, 2.0))
         put(k, "ts", t.scale.coerceIn(0.05, 10.0)); put(k, "tr", t.rotation.coerceIn(-360.0, 360.0))
     }
+
+    private fun clamp(t: Transform) = Transform(t.dx.coerceIn(-2.0, 2.0), t.dy.coerceIn(-2.0, 2.0), t.scale.coerceIn(0.05, 10.0), t.rotation.coerceIn(-3600.0, 3600.0))
+
+    fun setTransform(clipId: String, t: Transform) = edit("Transform") { writeTransform(clipId, t) }
 
     /** Parents a layer to a surface tracker, or detaches it (null). */
     fun attach(clipId: String, trackerId: String?, mode: AttachMode = AttachMode.PIN) = edit(if (trackerId == null) "Detach" else "Attach to tracker") {
@@ -379,7 +432,7 @@ class Editor internal constructor(
 
     companion object {
         private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep",
-            "tx", "ty", "ts", "tr", "parent", "attach", "bg")
+            "tx", "ty", "ts", "tr", "parent", "attach", "bg", "op", "kf", "kfLinear")
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
         /** Aim an import at this to get the first free layer (or audio track), creating one if needed. */
         const val NEW_LAYER = "new-layer"

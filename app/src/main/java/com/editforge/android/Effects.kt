@@ -107,6 +107,60 @@ void main() {
 }
 
 /**
+ * Opacity per frame ([Clip.opacityAt], keyframed or fixed): scales the layer's alpha so what's
+ * below shows through, like FFmpeg's alpha scaling on Windows.
+ */
+@UnstableApi
+class OpacityEffect(private val clip: Clip) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = OpacityProgram(clip, useHdr)
+}
+
+@UnstableApi
+private class OpacityProgram(private val clip: Clip, useHdr: Boolean) : BaseGlShaderProgram(useHdr, 1) {
+    private val program: GlProgram = try {
+        GlProgram(ChromaKeyProgram.VERTEX, FRAGMENT)
+    } catch (e: GlUtil.GlException) {
+        throw VideoFrameProcessingException(e)
+    }
+
+    init {
+        program.setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+    }
+
+    override fun configure(inputWidth: Int, inputHeight: Int) = Size(inputWidth, inputHeight)
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        try {
+            program.use()
+            program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            program.setFloatUniform("uAlpha", clip.opacityAt(presentationTimeUs.coerceIn(clip.startUs, clip.endUs - 1)).toFloat())
+            program.bindAttributesAndUniforms()
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e, presentationTimeUs)
+        }
+    }
+
+    override fun release() {
+        super.release()
+        try { program.delete() } catch (e: GlUtil.GlException) { throw VideoFrameProcessingException(e) }
+    }
+
+    companion object {
+        const val FRAGMENT = """
+precision mediump float;
+uniform sampler2D uTexSampler;
+uniform float uAlpha;
+varying vec2 vTexSamplingCoord;
+void main() {
+  vec4 src = texture2D(uTexSampler, vTexSamplingCoord);
+  gl_FragColor = vec4(src.rgb, src.a * uAlpha);
+}
+"""
+    }
+}
+
+/**
  * Camera tracking: maps the clip's crop window for the current moment ([CameraTrack.cropAt]) onto
  * the whole output frame. Frame timestamps are composition (timeline) time, so the window follows
  * the same source-time path the Windows renderer uses.

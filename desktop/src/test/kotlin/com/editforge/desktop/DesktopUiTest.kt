@@ -321,4 +321,31 @@ class DesktopUiTest {
         }
         dir.deleteRecursively()
     }
+
+    /** A keyframed layer: diamonds on the timeline, keyframe controls in the inspector. */
+    @Test fun keyframedLayer() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui10").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Intro", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            fun make(name: String, vararg args: String) = File(dir, name).also {
+                ff!!.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y") + args + listOf("-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", it.path))
+            }
+            app.import(id, e.snapshot().mainTrack!!.id, 0, make("City.mp4", "-f", "lavfi", "-i", "smptehdbars=s=1280x720:r=30:d=6"))
+            app.import(id, com.editforge.core.model.Editor.NEW_LAYER, 0, make("Logo.mp4", "-f", "lavfi", "-i", "mandelbrot=s=480x480:r=30", "-t", "5"))
+            val logo = e.snapshot().tracks.first { it.visual && it.id != e.snapshot().mainTrack!!.id }.clips.first().id
+            e.setTransform(logo, com.editforge.core.model.Transform(dx = -0.35, dy = -0.2, scale = 0.25, rotation = -20.0))
+            e.addKeyframe(logo, 0)
+            e.setPlacementAt(logo, 1_500_000, com.editforge.core.model.Transform(dx = 0.0, dy = 0.0, scale = 0.5, rotation = 0.0), 1.0)
+            e.setPlacementAt(logo, 4_000_000, com.editforge.core.model.Transform(dx = 0.3, dy = 0.15, scale = 0.35, rotation = 15.0), 0.4)
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = logo) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("3 keyframes").assertExists()
+            onNodeWithText("Ease in and out").performScrollTo()
+            waitForIdle()
+            shot("desktop-keyframes", screen())
+        }
+        dir.deleteRecursively()
+    }
 }

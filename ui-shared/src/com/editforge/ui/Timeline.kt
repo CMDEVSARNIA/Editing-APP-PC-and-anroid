@@ -183,6 +183,14 @@ fun Timeline(
                     alpha = if (track.hidden || (track.muted && track.kind == TrackKind.AUDIO)) 0.35f else 1f)
                 if (selected) drawRoundRect(Snow, Offset(left + inset, top + inset), Size((right - left - 2 * inset).coerceAtLeast(2f), h - 2 * inset), r,
                     style = Stroke(2.5f * d))
+                // Keyframes: small diamonds along the bottom of the clip.
+                clip.keyframes?.frames?.forEach { k ->
+                    val kx = x(clip.startUs + k.offsetUs)
+                    if (kx < left - 1 || kx > right + 1) return@forEach
+                    val cy = top + h - 9 * d; val r2 = 4.5f * d
+                    drawPath(Path().apply { moveTo(kx, cy - r2); lineTo(kx + r2, cy); lineTo(kx, cy + r2); lineTo(kx - r2, cy); close() },
+                        if (selected) Snow else Ink.copy(alpha = 0.75f))
+                }
                 val label = clip.text ?: clip.name
                 val textW = (right - left - 14 * d).toInt()
                 if (textW > 12) clipRect(left, top, right, top + h) {

@@ -209,6 +209,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     private fun look(p: Project, clip: Clip, m: Media, outW: Int, outH: Int): List<Effect> {
         val fx = mutableListOf<Effect>()
         clip.chroma?.let { fx += ChromaKeyEffect(it) }
+        if (clip.opacityAnimated || clip.opacity < 0.999) fx += OpacityEffect(clip)
         val cam = clip.camera?.takeIf { m.kind == MediaKind.VIDEO && m.width > 0 && m.height > 0 }
         fx += when {
             cam != null -> CameraEffect(clip, cam, m, outW, outH)
@@ -235,7 +236,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
                 val png = textPicture(c.text.orEmpty(), outW, outH)
                 items += EditedMediaItem.Builder(MediaItem.Builder().setUri(Uri.fromFile(png)).setImageDurationMs(((c.endUs - start) / 1000).coerceAtLeast(1)).build())
                     .setDurationUs(c.endUs - start).setFrameRate(p.canvas.fps)
-                    .setEffects(Effects(emptyList(), listOf(CornerPinEffect(p, c, outW, outH))))
+                    .setEffects(Effects(emptyList(), listOfNotNull(
+                        OpacityEffect(c).takeIf { c.opacityAnimated || c.opacity < 0.999 }, CornerPinEffect(p, c, outW, outH))))
                     .build()
                 at = c.endUs
             }

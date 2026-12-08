@@ -117,7 +117,7 @@ object LayerGeometry {
             return Homography(doubleArrayOf(sx, 0.0, -r.x * sx, 0.0, sy, -r.y * sy, 0.0, 0.0, 1.0))
         }
         val rect = baseRect(p, c, w, h) ?: return null
-        return Homography.fromQuads(UNIT_SQUARE, transformed(rect, c.transform, w.toDouble(), h.toDouble()))
+        return Homography.fromQuads(UNIT_SQUARE, transformed(rect, c.transformAt(t), w.toDouble(), h.toDouble()))
     }
 
     /** A tracker's surface on the canvas at timeline time [t] (as its footage is shown then), or null. */
@@ -136,7 +136,7 @@ object LayerGeometry {
     /** Canvas corners (TL, TR, BR, BL) of layer [c] at timeline time [t]; null if it isn't a visual layer. */
     fun corners(p: Project, c: Clip, t: Long, w: Int, h: Int): List<Pt>? {
         val base = baseRect(p, c, w, h) ?: return null
-        val own = transformed(base, c.transform, w.toDouble(), h.toDouble())
+        val own = transformed(base, c.transformAt(t), w.toDouble(), h.toDouble())
         val a = c.attach ?: return own
         val tr = p.tracker(a.trackerId) ?: return own
         if (tr.clipId == c.id) return own
@@ -144,7 +144,7 @@ object LayerGeometry {
         return when (a.mode) {
             AttachMode.PIN -> {
                 // The layer fills the surface; its transform moves/scales/turns it within the surface.
-                val inPlane = transformed(UNIT_SQUARE, c.transform, 1.0, 1.0)
+                val inPlane = transformed(UNIT_SQUARE, c.transformAt(t), 1.0, 1.0)
                 Homography.fromQuads(UNIT_SQUARE, now).apply(inPlane)
             }
             AttachMode.FOLLOW -> {

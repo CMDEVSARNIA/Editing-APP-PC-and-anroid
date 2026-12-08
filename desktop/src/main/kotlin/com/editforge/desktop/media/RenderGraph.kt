@@ -175,8 +175,16 @@ class RenderGraph(
         fun path(corner: Int, x: Boolean) = piecewise(keys.map { (dt, c) -> (offUs + dt) / 1_000_000.0 to if (x) c[corner].x else c[corner].y },
             variable = tVar, maxKeys = 600, tolerance = 0.2)
         val persp = (0 until 4).joinToString(":") { k -> "x$k='${path(k, true)}':y$k='${path(k, false)}'" }
-        return "scale=$cw:$ch,format=yuva420p,pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
-            retime + "fps=$fps,perspective=$persp:sense=destination:eval=frame"
+        // Opacity: fixed → scale the layer's alpha once (cheap, on the small frame); keyframed → per
+        // frame on the canvas, following the same eased curve, sampled like the corners.
+        val fixedAlpha = if (!clip.opacityAnimated && clip.opacityAt(clip.startUs) < 0.999)
+            "colorchannelmixer=aa=${f(clip.opacityAt(clip.startUs))},format=yuva420p," else ""
+        val fade = if (clip.opacityAnimated) {
+            val ops = keys.map { (dt, _) -> (offUs + dt) / 1_000_000.0 to clip.opacityAt((fromUs + offUs + dt).coerceAtMost(clip.endUs - 1)) }
+            ",geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*clip(${piecewise(ops, variable = "T", maxKeys = 300, tolerance = 0.002)},0,1)'"
+        } else ""
+        return "scale=$cw:$ch,format=yuva420p,${fixedAlpha}pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
+            retime + "fps=$fps,perspective=$persp:sense=destination:eval=frame" + fade
     }
 
     /**

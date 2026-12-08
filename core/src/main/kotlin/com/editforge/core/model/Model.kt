@@ -133,9 +133,23 @@ data class Clip(
     val attach: Attachment? = null,
     /** Canvas fill for this clip; null uses the project's. */
     val background: Background? = null,
+    /** 0–1; below 1 the layers underneath show through. */
+    val opacity: Double = 1.0,
+    /** Animation of position, scale, rotation and opacity; null when not animated. */
+    val keyframes: Keyframes? = null,
 ) {
-    /** Whether the layer is drawn through [LayerGeometry] (moved, attached) rather than simply fitted. */
-    val placed: Boolean get() = camera == null && (transform != Transform.NONE || attach != null)
+    /** Whether the layer is drawn through [LayerGeometry] (moved, attached, animated, see-through) rather than simply fitted. */
+    val placed: Boolean get() = camera == null &&
+        (transform != Transform.NONE || attach != null || keyframes != null || opacity < 1.0)
+
+    /** Position, scale and rotation at timeline time [timeUs] (keyframed or fixed). */
+    fun transformAt(timeUs: Long): Transform = keyframes?.at(timeUs - startUs)?.transform ?: transform
+
+    /** Opacity at timeline time [timeUs]. */
+    fun opacityAt(timeUs: Long): Double = keyframes?.at(timeUs - startUs)?.opacity ?: opacity
+
+    /** Whether opacity changes over time (needs a per-frame alpha in the renderers). */
+    val opacityAnimated: Boolean get() = keyframes?.frames?.map { it.opacity }?.distinct()?.let { it.size > 1 } == true
     val endUs: Long get() = startUs + durationUs
     operator fun contains(timeUs: Long) = timeUs in startUs until endUs
 }
