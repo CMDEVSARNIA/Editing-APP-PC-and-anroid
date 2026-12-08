@@ -100,6 +100,8 @@ class Editor internal constructor(
                 background = Background.decode(f.str("bg")),
                 opacity = (f.double("op") ?: 1.0).coerceIn(0.0, 1.0),
                 keyframes = Keyframes.decode(f.str("kf"), smooth = !f.bool("kfLinear")),
+                style = TextStyle.decode(f.str("style")) ?: TextStyle.DEFAULT,
+                animations = Animations.decode(f.str("anim")),
             )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
@@ -341,6 +343,10 @@ class Editor internal constructor(
     }
 
     /** Moves, scales or turns a layer (relative to its default spot, or within its surface when pinned). */
+    fun setTextStyle(clipId: String, style: TextStyle) = edit("Text style") { put("clip:$clipId", "style", style.encode()) }
+
+    fun setAnimations(clipId: String, a: Animations) = edit("Animation") { put("clip:$clipId", "anim", if (a.isEmpty) null else a.encode()) }
+
     fun setOpacity(clipId: String, opacity: Double) = edit("Opacity") { put("clip:$clipId", "op", opacity.coerceIn(0.0, 1.0)) }
 
     /**
@@ -432,7 +438,7 @@ class Editor internal constructor(
 
     companion object {
         private val LOOK_FIELDS = listOf("keyColor", "keySim", "keySmooth", "keySpill", "camPath", "camZoom", "camKeep",
-            "tx", "ty", "ts", "tr", "parent", "attach", "bg", "op", "kf", "kfLinear")
+            "tx", "ty", "ts", "tr", "parent", "attach", "bg", "op", "kf", "kfLinear", "style", "anim")
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
         /** Aim an import at this to get the first free layer (or audio track), creating one if needed. */
         const val NEW_LAYER = "new-layer"

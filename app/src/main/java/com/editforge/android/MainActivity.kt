@@ -81,6 +81,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val fontFamilies = HashMap<com.editforge.core.model.TextFont, androidx.compose.ui.text.font.FontFamily>()
+
     @Composable
     private fun Root(app: EditForgeApp) {
         var open by remember { mutableStateOf<String?>(null) }
@@ -120,7 +122,8 @@ class MainActivity : ComponentActivity() {
             }, onImportAudio = { track, at ->
                 pending = track to at
                 audioPicker.launch(arrayOf("audio/*"))
-            }, onPickImage = { done ->
+            }, fontFor = { f -> fontFamilies.getOrPut(f) { androidx.compose.ui.text.font.FontFamily(androidx.compose.ui.text.font.Font("fonts/${f.file}", assets)) } },
+            onPickImage = { done ->
                 pickedImage = done
                 imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             })

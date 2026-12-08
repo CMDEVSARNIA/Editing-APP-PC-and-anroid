@@ -84,8 +84,17 @@ UI at phone size, the same composables the APK runs).
   **eased in and out** (After Effects' easy ease) or **linear**. Diamonds on the clip show where they
   are. Keyframes move with the clip; split and trim keep them on the same frames of footage. Pinned
   and followed layers animate within their surface. Windows samples the motion every frame into the
-  FFmpeg graph (opacity animation uses a per-pixel `geq` filter, so it exports a bit slower); Android
+  FFmpeg graph (animated opacity is fed per frame to `colorchannelmixer` through `sendcmd`); Android
   computes it per frame in the GL pipeline.
+- **Text styles:** 12 one-tap looks (Classic, Bold, Caption, Label, Light label, Ember, Neon, Headline,
+  Elegant, Script, Comic, Marker), then change the font, size, colour, outline (width, colour,
+  opacity), background box, shadow and alignment. Seven bundled fonts: Outfit, Anton, Bebas Neue,
+  Playfair Display, Pacifico, Bangers (SIL OFL 1.1) and Permanent Marker (Apache 2.0); licences ship in
+  `licenses/` (Windows) and `assets/licenses` (Android). Multi-line text keeps its alignment.
+- **Animations** (text, overlays, pictures): **In** (fade, pop, slide up, slide from the left, zoom out,
+  spin), **Out** (fade, shrink, slide down, slide right, zoom in), each with its own length, and **Loop**
+  (pulse, wiggle, float, shake) for the whole clip. They stack on top of keyframes, so you can keyframe
+  the path and still pop in at the start.
 - **Surface tracking (like a corner-pin track in After Effects or Mocha):** select the footage,
   **Track a surface**, drag a rectangle over a flat thing (screen, sign, wall, table), drag its corners
   onto the thing's corners, **Track**. EditForge follows that surface through the whole clip,
@@ -119,13 +128,17 @@ UI at phone size, the same composables the APK runs).
   styles, and there are no custom speed curves (only ease in/out or linear). No manual fixing of a track that slipped
   (re-track from a better frame instead). Surfaces that leave the frame, get covered, or have no
   texture (a plain white wall) will lose the track.
-- Text is laid out in a box 90% of the canvas wide, so very long lines are cut at the edges.
+- Text is laid out in a box 90% of the canvas wide, so very long lines are cut at the edges. There is
+  no automatic line wrapping yet: press Enter for a new line.
+- The bundled fonts cover Latin scripts only; emoji, CJK, Arabic and similar text will show boxes.
+  No custom font import yet. Outline, shadow and blur are drawn by FFmpeg on Windows and by Android's
+  Canvas/GL on the phone, so they can differ by a pixel or two.
 - **Android chroma key, camera tracking, surface tracking, pinned layers, extra tracks and new ratios are untested on a device**, like the rest of the phone's
   preview/export. Tracking on the phone reads frames through MediaMetadataRetriever, which is
   noticeably slower than the PC (estimate: 1–2 minutes for a minute of video).
 - Export resolution is fixed at the 1080-class size (no 720p/2K/4K choice yet).
 - **No proxies yet:** phones download every file of every project, full size.
-- No effects, transitions, filters, captions or AI yet (Phases 2–3).
+- No video effects, transitions, filters, captions or AI yet (filters and effects are next).
 - Sync is LAN-only and **the connection is not encrypted** (the pairing code keeps strangers out, but
   don't use it on untrusted networks). Pinned TLS with QR pairing is next.
 
@@ -180,7 +193,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes. Next: text styles and animations, filters, effects, export resolution choice, filters, LUTs, color tools, masks, blend modes, transitions, text styles/animations, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations. Next: filters and colour adjustments, video effects, export resolution choice, LUTs, masks, blend modes, transitions, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |

@@ -2,6 +2,7 @@ package com.editforge.desktop
 
 import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithText
@@ -345,6 +346,36 @@ class DesktopUiTest {
             onNodeWithText("Ease in and out").performScrollTo()
             waitForIdle()
             shot("desktop-keyframes", screen())
+        }
+        dir.deleteRecursively()
+    }
+
+    /** Styled text with an animation: the text panel with font previews, on Windows. */
+    @Test fun textStylesPanel() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui11").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Titles", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            val f = File(dir, "Sunset.mp4")
+            ff!!.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "gradients=s=1280x720:r=30:speed=0.01", "-t", "5",
+                "-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", f.path))
+            app.import(id, e.snapshot().mainTrack!!.id, 0, f)
+            val track = e.snapshot().tracks.first { it.kind == TrackKind.TEXT }.id
+            val title = e.addClip(track, 0, 5_000_000, text = "SUMMER\nVIBES")
+            e.setTextStyle(title, com.editforge.core.model.TextStyle.PRESETS.first { it.first == "Comic" }.second)
+            e.setTransform(title, com.editforge.core.model.Transform(dy = -0.45))
+            e.setAnimations(title, com.editforge.core.model.Animations(com.editforge.core.model.AnimIn.POP, loop = com.editforge.core.model.AnimLoop.WIGGLE))
+            val sub = e.addClip(e.laneFor(TrackKind.TEXT, 0, 5_000_000), 0, 5_000_000, text = "a weekend by the sea")
+            e.setTextStyle(sub, com.editforge.core.model.TextStyle.PRESETS.first { it.first == "Script" }.second)
+            val tag = e.addClip(e.laneFor(TrackKind.TEXT, 0, 5_000_000), 0, 5_000_000, text = "EPISODE 3")
+            e.setTextStyle(tag, com.editforge.core.model.TextStyle.PRESETS.first { it.first == "Ember" }.second.copy(size = 0.9))
+            e.setTransform(tag, com.editforge.core.model.Transform(dy = 0.17))
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id, initialClip = title) } }
+            waitForIdle(); Thread.sleep(2500); waitForIdle()
+            onNodeWithText("Styles", ignoreCase = true).assertExists()
+            assertTrue(onAllNodesWithText("Marker").fetchSemanticsNodes().size == 2) // a style and a font
+            shot("desktop-text", screen())
         }
         dir.deleteRecursively()
     }

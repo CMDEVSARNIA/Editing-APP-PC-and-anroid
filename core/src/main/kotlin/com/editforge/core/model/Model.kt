@@ -137,19 +137,33 @@ data class Clip(
     val opacity: Double = 1.0,
     /** Animation of position, scale, rotation and opacity; null when not animated. */
     val keyframes: Keyframes? = null,
+    /** Text look (text clips). */
+    val style: TextStyle = TextStyle.DEFAULT,
+    /** In / out / loop animations; null when none. */
+    val animations: Animations? = null,
 ) {
     /** Whether the layer is drawn through [LayerGeometry] (moved, attached, animated, see-through) rather than simply fitted. */
     val placed: Boolean get() = camera == null &&
-        (transform != Transform.NONE || attach != null || keyframes != null || opacity < 1.0)
+        (transform != Transform.NONE || attach != null || keyframes != null || opacity < 1.0 || animations != null)
 
-    /** Position, scale and rotation at timeline time [timeUs] (keyframed or fixed). */
-    fun transformAt(timeUs: Long): Transform = keyframes?.at(timeUs - startUs)?.transform ?: transform
+    /** Keyframed (or fixed) position/scale/rotation and opacity at [timeUs], before animations. */
+    private fun keyed(timeUs: Long): Pair<Transform, Double> =
+        keyframes?.at(timeUs - startUs)?.let { it.transform to it.opacity } ?: (transform to opacity)
+
+    private fun animated(timeUs: Long): Pair<Transform, Double> {
+        val (t, o) = keyed(timeUs)
+        return animations?.apply(t, o, timeUs - startUs, durationUs) ?: (t to o)
+    }
+
+    /** Position, scale and rotation at timeline time [timeUs]: keyframes, then in/out/loop animations. */
+    fun transformAt(timeUs: Long): Transform = animated(timeUs).first
 
     /** Opacity at timeline time [timeUs]. */
-    fun opacityAt(timeUs: Long): Double = keyframes?.at(timeUs - startUs)?.opacity ?: opacity
+    fun opacityAt(timeUs: Long): Double = animated(timeUs).second
 
     /** Whether opacity changes over time (needs a per-frame alpha in the renderers). */
-    val opacityAnimated: Boolean get() = keyframes?.frames?.map { it.opacity }?.distinct()?.let { it.size > 1 } == true
+    val opacityAnimated: Boolean get() = animations?.fades == true ||
+        keyframes?.frames?.map { it.opacity }?.distinct()?.let { it.size > 1 } == true
     val endUs: Long get() = startUs + durationUs
     operator fun contains(timeUs: Long) = timeUs in startUs until endUs
 }

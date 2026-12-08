@@ -54,8 +54,12 @@ class DesktopMediaEngine(
 ) : MediaEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val work: File = Files.createTempDirectory("editforge-render").toFile().apply { deleteOnExit() }
-    private val font: File = File(work, "font.ttf").apply {
-        DesktopMediaEngine::class.java.classLoader.getResourceAsStream("fonts/Outfit-Bold.ttf")!!.use { i -> outputStream().use { i.copyTo(it) } }
+    /** Every text font next to the graphs (drawtext names them relatively); the default one is [font]. */
+    private val font: File = run {
+        for (f in com.editforge.core.model.TextFont.entries) File(work, f.file).outputStream().use { o ->
+            DesktopMediaEngine::class.java.classLoader.getResourceAsStream("fonts/${f.file}")!!.use { it.copyTo(o) }
+        }
+        File(work, com.editforge.core.model.TextFont.CLEAN.file)
     }
 
     private val frame = MutableStateFlow<ImageBitmap?>(null)

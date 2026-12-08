@@ -72,6 +72,8 @@ fun EditorScreen(
     onImportAudio: (trackId: String, atUs: Long) -> Unit = onImport,
     /** Pick one picture and add it to the project's media (not the timeline); gives its media id. Null: not offered. */
     onPickImage: (((mediaId: String) -> Unit) -> Unit)? = null,
+    /** The bundled text fonts as Compose fonts, for previews in the text panel. */
+    fontFor: ((com.editforge.core.model.TextFont) -> androidx.compose.ui.text.font.FontFamily?)? = null,
     /** Clip to select when the editor opens. */
     initialClip: String? = null,
 ) {
@@ -102,8 +104,10 @@ fun EditorScreen(
     }
     val inspector = @Composable { mod: Modifier ->
         Inspector(clip, project, editor, mod) { c ->
+            if (!c.text.isNullOrEmpty() || project.track(c.trackId)?.kind == TrackKind.TEXT) TextSection(c, editor, fontFor)
             BackgroundSection(project, c, editor, onPickImage)
             EffectsInspector(effects, project, c, playhead, engine, editor, onSeek = setPlayhead)
+            if (project.track(c.trackId)?.kind != TrackKind.AUDIO && c.camera == null) AnimationSection(c, editor)
         }
     }
 

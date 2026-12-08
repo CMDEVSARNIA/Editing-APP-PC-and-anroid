@@ -13,6 +13,8 @@ import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
+import com.editforge.core.model.TextAlign
+import com.editforge.core.model.TextStyle
 import java.io.File
 import java.util.Locale
 import kotlin.math.hypot
@@ -116,19 +118,25 @@ class RenderGraph(
                 val segStart = maxOf(clip.startUs, fromUs); val segEnd = minOf(clip.endUs, toUs)
                 val a = (segStart - fromUs) / 1_000_000.0
                 val b = (segEnd - fromUs) / 1_000_000.0
-                val size = LayerGeometry.fontPx(height)
-                val draw = "drawtext=fontfile=${fontFile.name}:textfile=${txt.name}:fontsize=$size:fontcolor=white:" +
-                    "borderw=${(size / 10).coerceAtLeast(1)}:bordercolor=black@0.55:line_spacing=${size / 5}:"
+                val st = clip.style
+                val size = LayerGeometry.fontPx(height, st)
+                val draw = drawText(st, size, txt.name)
+                val pad = (size * 0.4).roundToInt()
+                fun x(boxW: String) = when (st.align) {
+                    TextAlign.LEFT -> "$pad"; TextAlign.CENTER -> "($boxW-text_w)/2"; TextAlign.RIGHT -> "$boxW-text_w-$pad"
+                }
                 if (clip.placed) {
                     // Text as its own transparent layer, so it can be moved, pinned or attached like footage.
-                    val (bw, bh) = LayerGeometry.textBoxSize(text, width, height)
+                    val (bw, bh) = LayerGeometry.textBoxSize(text, width, height, st)
                     val rect = LayerGeometry.baseRect(project, clip, width, height) ?: return@forEachIndexed
                     filters += "color=c=black@0:s=${bw}x$bh:r=$fps:d=${s(segEnd - segStart)},format=yuva420p," +
-                        draw + "x=(w-text_w)/2:y=(h-text_h)/2," +
+                        draw + "x=${x("w")}:y=(h-text_h)/2," +
                         placed(clip, rect, segStart - fromUs, segEnd - segStart, "setpts=PTS-STARTPTS+${f(a)}/TB,") + "[tl$i]"
                     filters += "[$last][tl$i]overlay=0:0:eof_action=pass:enable='between(t,${f(a)},${f(b)})'[t$i]"
                 } else {
-                    filters += "[$last]" + draw + "x=(w-text_w)/2:y=h*0.72-text_h/2:enable='between(t,${f(a)},${f(b)})'[t$i]"
+                    val margin = (width * 0.05).roundToInt()
+                    val bx = when (st.align) { TextAlign.LEFT -> "${margin + pad}"; TextAlign.CENTER -> "(w-text_w)/2"; TextAlign.RIGHT -> "w-text_w-${margin + pad}" }
+                    filters += "[$last]" + draw + "x=$bx:y=h*0.72-text_h/2:enable='between(t,${f(a)},${f(b)})'[t$i]"
                 }
                 last = "t$i"
             }
@@ -156,6 +164,17 @@ class RenderGraph(
         return inputs + scriptArgs(file.name)
     }
 
+    /** drawtext for a [TextStyle]: font, colour, outline, label box, shadow, line alignment (x/y added by the caller). */
+    private fun drawText(st: TextStyle, size: Int, textFile: String): String {
+        fun c(rgb: Int, a: Double) = String.format(Locale.US, "0x%06X@%.3f", rgb and 0xFFFFFF, a)
+        val sb = StringBuilder("drawtext=fontfile=${st.font.file}:textfile=$textFile:fontsize=$size:fontcolor=${c(st.color, 1.0)}:")
+        if (st.outline > 0) sb.append("borderw=${(size * st.outline).roundToInt().coerceAtLeast(1)}:bordercolor=${c(st.outlineColor, st.outlineOpacity)}:")
+        if (st.box) sb.append("box=1:boxcolor=${c(st.boxColor, st.boxOpacity)}:boxborderw=${(size * 0.35).roundToInt()}:")
+        if (st.shadow) { val o = (size * 0.06).roundToInt().coerceAtLeast(1); sb.append("shadowx=$o:shadowy=$o:shadowcolor=black@0.6:") }
+        sb.append("text_align=${st.align.name.lowercase()}:line_spacing=${size / 5}:")
+        return sb.toString()
+    }
+
     /**
      * A placed layer (moved, pinned or attached): the picture, with a transparent 2 px border so
      * edges don't smear, stretched to the canvas and then warped so its corners land on
@@ -175,16 +194,24 @@ class RenderGraph(
         fun path(corner: Int, x: Boolean) = piecewise(keys.map { (dt, c) -> (offUs + dt) / 1_000_000.0 to if (x) c[corner].x else c[corner].y },
             variable = tVar, maxKeys = 600, tolerance = 0.2)
         val persp = (0 until 4).joinToString(":") { k -> "x$k='${path(k, true)}':y$k='${path(k, false)}'" }
-        // Opacity: fixed → scale the layer's alpha once (cheap, on the small frame); keyframed → per
-        // frame on the canvas, following the same eased curve, sampled like the corners.
-        val fixedAlpha = if (!clip.opacityAnimated && clip.opacityAt(clip.startUs) < 0.999)
-            "colorchannelmixer=aa=${f(clip.opacityAt(clip.startUs))},format=yuva420p," else ""
-        val fade = if (clip.opacityAnimated) {
-            val ops = keys.map { (dt, _) -> (offUs + dt) / 1_000_000.0 to clip.opacityAt((fromUs + offUs + dt).coerceAtMost(clip.endUs - 1)) }
-            ",geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*clip(${piecewise(ops, variable = "T", maxKeys = 300, tolerance = 0.002)},0,1)'"
-        } else ""
-        return "scale=$cw:$ch,format=yuva420p,${fixedAlpha}pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
-            retime + "fps=$fps,perspective=$persp:sense=destination:eval=frame" + fade
+        // Opacity, on the small frame after retiming (timestamps are timeline time): fixed → scale alpha
+        // once; animated (keyframes, fades) → sendcmd sets the alpha gain on every frame, from the same
+        // curve Android evaluates per frame. One value per frame, not a per-pixel expression.
+        val alpha = when {
+            clip.opacityAnimated -> {
+                val tag = "op${Integer.toHexString(clip.id.hashCode())}${offUs}"
+                val cmds = keys.joinToString("\n") { (dt, _) ->
+                    "${f((offUs + dt) / 1_000_000.0)} colorchannelmixer@$tag aa ${f(clip.opacityAt((fromUs + offUs + dt).coerceAtMost(clip.endUs - 1)))};"
+                }
+                val file = File(workDir, "$tag-${Integer.toHexString(cmds.hashCode())}.cmd").apply { if (!isFile) writeText(cmds) }
+                "sendcmd=f=${file.name},colorchannelmixer@$tag=aa=${f(clip.opacityAt(fromUs + offUs))},format=yuva420p,"
+            }
+            clip.opacityAt(clip.startUs) < 0.999 -> "colorchannelmixer=aa=${f(clip.opacityAt(clip.startUs))},format=yuva420p,"
+            else -> ""
+        }
+        return "scale=$cw:$ch,format=yuva420p," + retime + "fps=$fps," + alpha +
+            "pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,scale=$width:$height,setsar=1," +
+            "perspective=$persp:sense=destination:eval=frame"
     }
 
     /**

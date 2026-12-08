@@ -72,11 +72,12 @@ data class PlaneTracker(val id: String, val clipId: String, val name: String, va
  */
 object LayerGeometry {
     /** Text box: 90% of the canvas wide, lines × 1.5 × font size tall, centred 72% down. Font size 4.5% of the height. */
-    fun fontPx(h: Int) = (h * 0.045).roundToInt().coerceAtLeast(10)
+    fun fontPx(h: Int, style: TextStyle = TextStyle.DEFAULT) = (h * 0.045 * style.size).roundToInt().coerceAtLeast(10)
 
-    fun textBoxSize(text: String, w: Int, h: Int): Pair<Int, Int> {
+    /** The text layer's box: 90% of the canvas wide, tall enough for its lines (and a label's padding). */
+    fun textBoxSize(text: String, w: Int, h: Int, style: TextStyle = TextStyle.DEFAULT): Pair<Int, Int> {
         val lines = text.lines().size.coerceAtLeast(1)
-        val f = fontPx(h)
+        val f = fontPx(h, style)
         return ((w * 0.9).roundToInt() / 2 * 2) to ((lines * f * 1.5 + f * 0.6).roundToInt() / 2 * 2)
     }
 
@@ -89,7 +90,7 @@ object LayerGeometry {
                 val s = minOf(w.toDouble() / mw, h.toDouble() / mh)
                 Triple(mw * s, mh * s, h / 2.0)
             }
-            !c.text.isNullOrBlank() -> { val (tw, th) = textBoxSize(c.text, w, h); Triple(tw.toDouble(), th.toDouble(), h * 0.72) }
+            !c.text.isNullOrBlank() -> { val (tw, th) = textBoxSize(c.text, w, h, c.style); Triple(tw.toDouble(), th.toDouble(), h * 0.72) }
             else -> return null
         }
         val cx = w / 2.0

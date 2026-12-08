@@ -47,6 +47,9 @@ import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.Media
 import com.editforge.core.model.BackgroundKind
 import com.editforge.core.model.MediaKind
+import com.editforge.core.model.TextAlign
+import com.editforge.core.model.TextFont
+import com.editforge.core.model.TextStyle
 import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
 import com.editforge.core.model.TrackKind
@@ -233,7 +236,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
                 val start = maxOf(c.startUs, at)
                 if (c.endUs - start < 1_000) continue
                 if (start - at >= 1_000) items += gap(start - at, p.canvas.fps, outW, outH, bottom = false)
-                val png = textPicture(c.text.orEmpty(), outW, outH)
+                val png = textPicture(c.text.orEmpty(), c.style, outW, outH)
                 items += EditedMediaItem.Builder(MediaItem.Builder().setUri(Uri.fromFile(png)).setImageDurationMs(((c.endUs - start) / 1000).coerceAtLeast(1)).build())
                     .setDurationUs(c.endUs - start).setFrameRate(p.canvas.fps)
                     .setEffects(Effects(emptyList(), listOfNotNull(
@@ -251,21 +254,52 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         runCatching { Typeface.create(context.resources.getFont(R.font.outfit), Typeface.BOLD) }.getOrDefault(Typeface.DEFAULT_BOLD)
     }
 
-    /** The text drawn like the Windows renderer: white, thin dark outline, lines centred in the text box. */
-    private fun textPicture(text: String, outW: Int, outH: Int): File {
-        val (bw, bh) = LayerGeometry.textBoxSize(text, outW, outH)
-        val f = File(context.cacheDir, "text-${Integer.toHexString(text.hashCode())}-${text.length}-${bw}x$bh.png")
+    private val typefaces = HashMap<TextFont, Typeface>()
+
+    /** The bundled font files (the same ones the Windows renderer gives FFmpeg). */
+    private fun typeface(f: TextFont): Typeface = synchronized(typefaces) {
+        typefaces.getOrPut(f) { runCatching { Typeface.createFromAsset(context.assets, "fonts/${f.file}") }.getOrDefault(outfitBold) }
+    }
+
+    /**
+     * The text drawn like the Windows renderer (FFmpeg drawtext): the style's font and colour, an
+     * outline of the same width outside the letters, a label box around the whole block, a drop
+     * shadow, lines aligned within the block, the block placed in the text box.
+     */
+    private fun textPicture(text: String, st: TextStyle, outW: Int, outH: Int): File {
+        val (bw, bh) = LayerGeometry.textBoxSize(text, outW, outH, st)
+        val key = Integer.toHexString((text + st.encode()).hashCode())
+        val f = File(context.cacheDir, "text-$key-${text.length}-${bw}x$bh.png")
         if (f.isFile) return f
-        val size = LayerGeometry.fontPx(outH).toFloat()
+        val size = LayerGeometry.fontPx(outH, st).toFloat()
+        fun argb(rgb: Int, a: Double) = Color.argb((a * 255).toInt().coerceIn(0, 255), rgb shr 16 and 255, rgb shr 8 and 255, rgb and 255)
         val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(bmp)
-        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = outfitBold; textSize = size; color = Color.WHITE; textAlign = Paint.Align.CENTER }
-        val stroke = Paint(fill).apply { style = Paint.Style.STROKE; strokeWidth = maxOf(1f, size / 10); color = Color.argb(140, 0, 0, 0) }
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = typeface(st.font); textSize = size; color = argb(st.color, 1.0); textAlign = Paint.Align.LEFT }
+        // drawtext's border is outside the glyph; a stroke straddles the outline, so twice as wide.
+        val border = if (st.outline > 0) maxOf(1f, Math.round(size * st.outline).toFloat()) else 0f
+        val stroke = Paint(fill).apply { style = Paint.Style.STROKE; strokeWidth = border * 2; strokeJoin = Paint.Join.ROUND; color = argb(st.outlineColor, st.outlineOpacity) }
+        val shadow = Paint(fill).apply { color = Color.argb(153, 0, 0, 0) }
         val lines = text.lines()
-        val lineH = size * 1.2f
-        var y = (bh - lineH * lines.size) / 2 - fill.fontMetrics.ascent
-        for (line in lines) {
-            canvas.drawText(line, bw / 2f, y, stroke); canvas.drawText(line, bw / 2f, y, fill)
+        val spacing = size / 5
+        val fm = fill.fontMetrics
+        val lineH = (fm.descent - fm.ascent) + spacing
+        val widths = lines.map { fill.measureText(it) }
+        val blockW = widths.maxOrNull() ?: 0f
+        val blockH = lineH * lines.size - spacing
+        val pad = Math.round(size * 0.4).toFloat()
+        val left = when (st.align) { TextAlign.LEFT -> pad; TextAlign.CENTER -> (bw - blockW) / 2; TextAlign.RIGHT -> bw - blockW - pad }
+        val top = (bh - blockH) / 2
+        if (st.box) {
+            val b = Math.round(size * 0.35).toFloat()
+            canvas.drawRect(left - b, top - b, left + blockW + b, top + blockH + b, Paint().apply { color = argb(st.boxColor, st.boxOpacity) })
+        }
+        var y = top - fm.ascent
+        lines.forEachIndexed { i, line ->
+            val x = left + when (st.align) { TextAlign.LEFT -> 0f; TextAlign.CENTER -> (blockW - widths[i]) / 2; TextAlign.RIGHT -> blockW - widths[i] }
+            if (st.shadow) { val o = maxOf(1f, Math.round(size * 0.06).toFloat()); canvas.drawText(line, x + o, y + o, shadow) }
+            if (border > 0) canvas.drawText(line, x, y, stroke)
+            canvas.drawText(line, x, y, fill)
             y += lineH
         }
         f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }

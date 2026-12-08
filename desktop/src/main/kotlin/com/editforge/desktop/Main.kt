@@ -63,6 +63,11 @@ fun main() {
     }
 }
 
+private val textFonts = HashMap<com.editforge.core.model.TextFont, FontFamily>()
+
+/** A bundled text font for previews (the same file the renderer uses). */
+fun textFont(f: com.editforge.core.model.TextFont): FontFamily = textFonts.getOrPut(f) { FontFamily(Font("fonts/${f.file}")) }
+
 @Composable
 fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String? = null, initialClip: String? = null) {
     var open by remember { mutableStateOf(initialProject) }
@@ -74,6 +79,7 @@ fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String
         EditorScreen(app.workspace, id, app.hub, logo, onBack = { app.engine?.pause(); open = null },
             onImport = { track, at -> pickFiles().fold(at) { t, f -> t + app.import(id, track, t, f) } },
             onPickImage = { done -> pickFiles().firstOrNull()?.let { done(app.importMedia(id, it).first) } },
+            fontFor = ::textFont,
             engine = app.engine, initialClip = initialClip)
     }
 }

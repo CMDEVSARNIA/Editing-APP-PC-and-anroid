@@ -28,7 +28,7 @@ compose.desktop {
             modules("java.instrument", "jdk.unsupported", "java.naming")
             targetFormats(TargetFormat.Exe, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "EditForge"
-            packageVersion = "0.7.0"
+            packageVersion = "0.8.0"
             description = "Edit on your PC and phone at the same time."
             vendor = "EditForge"
             windows {
