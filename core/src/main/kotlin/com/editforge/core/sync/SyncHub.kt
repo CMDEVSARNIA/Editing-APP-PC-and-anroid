@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedReader
@@ -71,8 +72,11 @@ class SyncHub(
         return ss.localPort
     }
 
+    @Volatile private var clientCode = code
+
     /** Connect to a server and stay connected: retries every few seconds if the link drops. */
-    fun connect(host: String, port: Int = Msg.DEFAULT_PORT) {
+    fun connect(host: String, port: Int = Msg.DEFAULT_PORT, pairCode: String = code) {
+        clientCode = pairCode
         clientJob?.cancel()
         clientJob = scope.launch {
             while (isActive) {
@@ -130,17 +134,23 @@ class SyncHub(
             connections += this
             val pinger = scope.launch { while (isActive) { delay(15_000); send(Msg.Ping) } }
             try {
-                if (!isServer) send(Msg.Hello(workspace.deviceId, deviceName, code))
+                if (!isServer) send(Msg.Hello(workspace.deviceId, deviceName, clientCode))
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isBlank()) continue
                     handle(Msg.decode(line))
                 }
+            } catch (e: java.io.IOException) {
+                // Link dropped or closed on shutdown: a normal disconnect. The client side reconnects.
+                if (!isServer) throw e
+            } catch (e: kotlinx.serialization.SerializationException) {
+                // Not an EditForge peer (or a newer protocol we can't read): drop the connection.
+                if (!isServer) throw e
             } finally {
                 pinger.cancel()
                 connections -= this
                 close()
-                peer?.let { p -> _peers.value = _peers.value - p }
+                peer?.let { p -> _peers.update { it - p } }
                 if (_peers.value.isEmpty()) _status.value = if (server != null) "Waiting for devices" else "Not connected"
             }
         }
@@ -171,7 +181,7 @@ class SyncHub(
         private fun onPeer(p: PeerInfo) {
             peer = p
             ready = true
-            _peers.value = _peers.value + p
+            _peers.update { it + p }
             _status.value = "Connected: " + _peers.value.joinToString { it.name }
             send(Msg.Have(workspace.projectIds().associateWith { workspace.doc(it).versions() }))
         }

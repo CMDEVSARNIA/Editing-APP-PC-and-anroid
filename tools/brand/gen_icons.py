@@ -171,6 +171,9 @@ def main():
     write("design/logo-mark.svg", svg(background=False))
     write("design/logo-monochrome.svg", svg(mono="#000000"))
     write("design/logo-light.svg", svg(mono="#F3F3F6"))
+    # In-app mark for the desktop app: no background, cropped to the mark. Window icon: the full logo.
+    write("desktop/src/main/resources/logo.svg", svg(background=False).replace('viewBox="0 0 108 108"', 'viewBox="22 10 64 64"'))
+    write("desktop/src/main/resources/icon.svg", svg())
 
     res = "app/src/main/res"
     write(f"{res}/drawable/ic_launcher_background.xml", HEADER.format(
