@@ -12,6 +12,7 @@ import androidx.compose.ui.layout.ContentScale
 import com.editforge.core.media.MediaStore
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
+import kotlin.math.roundToInt
 import com.editforge.core.model.Project
 import com.editforge.core.tracking.FrameSource
 import com.editforge.core.tracking.GrayFrame
@@ -185,6 +186,55 @@ class DesktopMediaEngine(
         }.getOrNull()
     }
 
+    private val strips = java.util.concurrent.ConcurrentHashMap<String, com.editforge.ui.Filmstrip>()
+    private val waves = java.util.concurrent.ConcurrentHashMap<String, com.editforge.ui.Waveform>()
+
+    override suspend fun filmstrip(media: Media): com.editforge.ui.Filmstrip? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val key = media.sha256 ?: return@withContext null
+        strips[key]?.let { return@withContext it }
+        if (media.kind == MediaKind.AUDIO) return@withContext null
+        val file = fileOf(media) ?: return@withContext null
+        val h = STRIP_H
+        val w = if (media.width > 0 && media.height > 0) ((h * media.width / media.height.toDouble()) / 2).roundToInt().coerceIn(16, 80) * 2 else h * 16 / 9
+        val still = media.kind == MediaKind.IMAGE
+        val interval = if (still) Long.MAX_VALUE else maxOf(1_000_000L, media.durationUs / STRIP_MAX)
+        // Long files: keyframes only (seconds apart on phones), so a strip doesn't decode the whole film.
+        val fast = !still && media.durationUs > 120_000_000L
+        runCatching {
+            val args = listOf("-hide_banner", "-loglevel", "error") + (if (fast) listOf("-skip_frame", "nokey") else emptyList()) +
+                listOf("-i", file.path, "-an") +
+                (if (still) listOf("-frames:v", "1", "-vf", "scale=$w:$h")
+                 else listOf("-vf", "fps=1000000/$interval,scale=$w:$h", "-frames:v", "${STRIP_MAX + 2}")) +
+                listOf("-f", "rawvideo", "-pix_fmt", "bgra", "-")
+            val bgra = ff.run(ff.ffmpeg, args, 300, work)
+            val n = bgra.size / (w * h * 4)
+            if (n == 0) return@runCatching null
+            com.editforge.ui.Filmstrip((0 until n).map { i -> toBitmap(bgra.copyOfRange(i * w * h * 4, (i + 1) * w * h * 4), w, h) }, interval)
+                .also { strips[key] = it }
+        }.getOrNull()
+    }
+
+    override suspend fun waveform(media: Media): com.editforge.ui.Waveform? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val key = media.sha256 ?: return@withContext null
+        waves[key]?.let { return@withContext it }
+        if (media.kind == MediaKind.IMAGE) return@withContext null
+        val file = fileOf(media) ?: return@withContext null
+        runCatching {
+            val pcm = ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-i", file.path, "-vn", "-ac", "1",
+                "-ar", "$WAVE_RATE", "-f", "s16le", "-"), 300, work)
+            val per = WAVE_RATE / 50 // 20 ms a peak
+            val samples = pcm.size / 2
+            if (samples == 0) return@runCatching null
+            val peaks = FloatArray((samples + per - 1) / per)
+            for (i in 0 until samples) {
+                val v = kotlin.math.abs(((pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xFF)).toShort().toInt()) / 32768f
+                val k = i / per
+                if (v > peaks[k]) peaks[k] = v
+            }
+            com.editforge.ui.Waveform(peaks, 20_000).also { waves[key] = it }
+        }.getOrNull()
+    }
+
     private fun renderFrame(p: Project, t: Long, rough: Boolean = false): ImageBitmap? {
         val (size, bytes) = renderFrameBgra(p, t, rough = rough)
         return if (bytes.size >= size.first * size.second * 4) toBitmap(bytes, size.first, size.second) else null
@@ -330,6 +380,9 @@ class DesktopMediaEngine(
         private const val PREVIEW = "Preview: "
         private const val THUMB_W = 192
         private const val THUMB_H = 108
+        private const val STRIP_H = 72
+        private const val STRIP_MAX = 150
+        private const val WAVE_RATE = 8000
 
         /**
          * The project without [c] (its canvas fill kept, if it has one: the clip is made invisible

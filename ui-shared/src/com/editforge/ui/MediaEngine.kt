@@ -74,6 +74,12 @@ interface MediaEngine {
 
     /** A small picture of [media] for the media bin (a frame near its start); null for sound or when it isn't here. */
     suspend fun thumbnail(media: Media): androidx.compose.ui.graphics.ImageBitmap? = null
+
+    /** Small frames along a video (or one for a picture) for the timeline's clips; null when unavailable. */
+    suspend fun filmstrip(media: Media): Filmstrip? = null
+
+    /** How loud a sound file is along its length, for the timeline's audio clips; null when unavailable. */
+    suspend fun waveform(media: Media): Waveform? = null
 }
 
 private val NoProblem: StateFlow<String?> = kotlinx.coroutines.flow.MutableStateFlow(null)
@@ -100,4 +106,23 @@ fun averageRgb(rgb: ByteArray, w: Int, h: Int, nx: Float, ny: Float): Int {
         r += rgb[i].toInt() and 0xFF; g += rgb[i + 1].toInt() and 0xFF; b += rgb[i + 2].toInt() and 0xFF; n++
     }
     return ((r / n) shl 16) or ((g / n) shl 8) or (b / n)
+}
+
+/** Frame i shows the source at i × [intervalUs] (a single frame: the whole file). All frames are the same size. */
+class Filmstrip(val frames: List<androidx.compose.ui.graphics.ImageBitmap>, val intervalUs: Long) {
+    fun at(sourceUs: Long): androidx.compose.ui.graphics.ImageBitmap =
+        frames[(sourceUs / intervalUs.coerceAtLeast(1)).toInt().coerceIn(0, frames.size - 1)]
+}
+
+/** Peak level (0..1) of each [stepUs] of the sound. */
+class Waveform(val peaks: FloatArray, val stepUs: Long) {
+    /** The loudest peak between two source times. */
+    fun peak(fromUs: Long, toUs: Long): Float {
+        if (peaks.isEmpty()) return 0f
+        val a = (fromUs / stepUs).toInt().coerceIn(0, peaks.size - 1)
+        val b = (toUs / stepUs).toInt().coerceIn(a, peaks.size - 1)
+        var m = 0f
+        for (i in a..b) if (peaks[i] > m) m = peaks[i]
+        return m
+    }
 }

@@ -54,6 +54,9 @@ UI at phone size, the same composables the APK runs).
   playhead and clip edges, can change track); drag a clip's end to trim it; right-click a clip for
   Split, Duplicate, Delete and Ripple delete. The wheel scrolls along time, Ctrl + wheel zooms around
   the mouse, **Fit** shows the whole project, and the view follows the playhead while playing.
+- **Clips show what's in them (Windows):** video and picture clips show a filmstrip of their frames
+  (with the trim taken into account), and sound clips a waveform that follows their volume. They're
+  made once per file in the background, so a clip may be plain for a moment after import.
 - **Timeline on the phone:** CapCut's mobile timeline with the playhead fixed in the middle; tap to
   select, drag a selected clip to move it, drag its ends to trim.
 - **Media bin (Windows):** the left panel holds everything imported into the project, with a
@@ -179,9 +182,10 @@ UI at phone size, the same composables the APK runs).
   cut-out, but scrubbing is still limited by this. A decoder that stays open is the next big speed-up.
 
 - **Android has been tried on one real phone, by hand.** A video was edited on 0.9.2 with two audio
-  sources mixed, and it went well. The build machine still has no emulator: automated checks run under
-  Robolectric (`ImportPreviewTest`, which caught the import crash of 0.9.0), which fakes the
-  decoders. Phone export, tracking, chroma key and the newer features remain untried on a device.
+  sources mixed and exported, and the export came out right. The build machine still has no emulator:
+  automated checks run under Robolectric (`ImportPreviewTest`, which caught the import crash of
+  0.9.0), which fakes the decoders. Tracking, chroma key, pinned layers and the newer features remain
+  untried on a device.
 - **This is planar tracking, not a 3D camera solve.** After Effects' 3D Camera Tracker reconstructs
   the camera and lets you place things anywhere in a 3D scene; EditForge tracks flat surfaces. For
   text and green-screen clips stuck to walls, screens and signs that covers most real uses. Things

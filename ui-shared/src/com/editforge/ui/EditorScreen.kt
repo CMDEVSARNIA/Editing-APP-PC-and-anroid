@@ -203,6 +203,16 @@ fun EditorScreen(
     SideEffect { EditorKeys.handle = keys }
     DisposableEffect(Unit) { onDispose { EditorKeys.handle = null } }
     val tracksScroll = rememberScrollState()
+    // Filmstrips and waveforms for the timeline, made once per file in the background (again when a file arrives).
+    val strips = remember { androidx.compose.runtime.mutableStateMapOf<String, Filmstrip>() }
+    val waves = remember { androidx.compose.runtime.mutableStateMapOf<String, Waveform>() }
+    LaunchedEffect(engine, project.media.map { it.id }, missing.size) {
+        val e = engine ?: return@LaunchedEffect
+        for (m in project.media) {
+            if (m.kind != com.editforge.core.model.MediaKind.AUDIO && m.id !in strips) e.filmstrip(m)?.let { strips[m.id] = it }
+            if (m.kind == com.editforge.core.model.MediaKind.AUDIO && m.id !in waves) e.waveform(m)?.let { waves[m.id] = it }
+        }
+    }
     // From the media bin: "+" (track null: the main track for pictures and video) or a drop on the timeline.
     val placeMedia: (com.editforge.core.model.Media, com.editforge.core.model.Track?, Long, Boolean) -> Unit = { m, track, at0, dropped ->
         val dur = m.durationUs.coerceAtLeast(100_000)
@@ -223,7 +233,7 @@ fun EditorScreen(
         Timeline(project, playheadNow, setPlayhead, selected, { selected = it },
             { id, start, track -> editor.dropClip(id, start, track) }, view, mod, trackActions, onScrub = { scrubbing.value = it },
             onTrim = { id, start, inUs, dur -> editor.trimClip(id, start, inUs, dur) }, menu = clipMenu,
-            tracksOverflow = { tracksScroll.maxValue > 0 })
+            tracksOverflow = { tracksScroll.maxValue > 0 }, strips = strips, waves = waves)
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {

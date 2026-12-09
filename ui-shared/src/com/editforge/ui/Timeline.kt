@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -182,6 +183,9 @@ fun Timeline(
     menu: ClipMenu? = null,
     /** True when the tracks don't fit and the plain wheel should scroll them up and down instead of along time. */
     tracksOverflow: () -> Boolean = { false },
+    /** Pictures along video clips and loudness along audio clips, by media id (filled in as they're made). */
+    strips: Map<String, Filmstrip> = emptyMap(),
+    waves: Map<String, Waveform> = emptyMap(),
 ) {
     // Room for every label on screen (ruler, clips, track names): a small cache re-lays them out every frame.
     val measurer = rememberTextMeasurer(cacheSize = 256)
@@ -338,8 +342,45 @@ fun Timeline(
                 val r = CornerRadius(6 * d)
                 val inset = 2 * d
                 val cw = (right - left - 2 * inset).coerceAtLeast(2f)
-                drawRoundRect(brush, Offset(left + inset, top + inset), Size(cw, h - 2 * inset), r,
-                    alpha = if (track.hidden || (track.muted && track.kind == TrackKind.AUDIO)) 0.35f else 1f)
+                val dim = track.hidden || (track.muted && track.kind == TrackKind.AUDIO)
+                drawRoundRect(brush, Offset(left + inset, top + inset), Size(cw, h - 2 * inset), r, alpha = if (dim) 0.35f else 1f)
+                // What's in the clip: its frames along a video or picture, its loudness along a sound.
+                val strip = clip.mediaId?.let { strips[it] }?.takeIf { track.visual }
+                val wave = clip.mediaId?.let { waves[it] }?.takeIf { track.kind == TrackKind.AUDIO }
+                val usPerPx = 1_000_000f / zoom
+                if (strip != null) {
+                    val th = h - 2 * inset
+                    val first = strip.frames[0]
+                    val tw = th * first.width / first.height
+                    val clipPath = Path().apply { addRoundRect(androidx.compose.ui.geometry.RoundRect(left + inset, top + inset, left + inset + cw, top + h - inset, r)) }
+                    clipPath(clipPath) {
+                        var k = maxOf(0, ((-left) / tw).toInt())
+                        while (true) {
+                            val tx = left + inset + k * tw
+                            if (tx > minOf(right, w)) break
+                            val src = clip.inUs + ((tx + tw / 2 - left) * usPerPx * clip.speed).toLong()
+                            val img = strip.at(src)
+                            drawImage(img, dstOffset = androidx.compose.ui.unit.IntOffset(tx.toInt(), (top + inset).toInt()),
+                                dstSize = androidx.compose.ui.unit.IntSize(tw.toInt() + 1, th.toInt()), alpha = if (dim) 0.35f else 1f)
+                            k++
+                        }
+                        drawRect(Night.copy(alpha = 0.6f), Offset(left + inset, top + inset), Size(cw, 19 * d))
+                    }
+                }
+                if (wave != null) {
+                    val mid = top + h * 0.58f
+                    val amp = h * 0.36f
+                    val gain = clip.volume.toFloat().coerceIn(0f, 1.5f)
+                    var px = maxOf(left + inset, 0f)
+                    val end = minOf(right - inset, w)
+                    while (px < end) {
+                        val from = clip.inUs + ((px - left) * usPerPx * clip.speed).toLong()
+                        val v = (Math.pow(wave.peak(from, from + (2 * usPerPx * clip.speed).toLong()).toDouble(), 0.7).toFloat() * gain).coerceAtMost(1f)
+                        val bh = (v * amp).coerceAtLeast(0.5f * d)
+                        drawLine(Night.copy(alpha = 0.55f), Offset(px, mid - bh), Offset(px, mid + bh), strokeWidth = 1.4f * d)
+                        px += 2 * d
+                    }
+                }
                 if (selected) {
                     drawRoundRect(Snow, Offset(left + inset, top + inset), Size(cw, h - 2 * inset), r, style = Stroke(2.5f * d))
                     // Trim handles.
@@ -359,8 +400,10 @@ fun Timeline(
                 val label = clip.text ?: clip.name
                 val textW = (right - left - 20 * d).toInt()
                 if (textW > 12) clipRect(left, top, right, top + h) {
-                    drawText(measurer, label, Offset(maxOf(left, 0f) + 10 * d, top + 6 * d), TextStyle(color = Ink, fontSize = 11.sp),
-                        overflow = TextOverflow.Ellipsis, maxLines = 1, size = Size(textW.toFloat(), 18 * d))
+                    // The colour goes in at draw time: the measurer caches layouts with the colour they were first made with.
+                    val layout = measurer.measure(label, TextStyle(fontSize = 11.sp), overflow = TextOverflow.Ellipsis, maxLines = 1,
+                        constraints = Constraints(maxWidth = textW, maxHeight = (18 * d).toInt()))
+                    drawText(layout, color = if (strip != null) Snow else Ink, topLeft = Offset(maxOf(left, 0f) + 10 * d, top + 4 * d))
                     if (clip.speed != 1.0) drawText(measurer, "${trimNum(clip.speed)}×", Offset(maxOf(left, 0f) + 10 * d, top + h - 20 * d),
                         TextStyle(color = Ink.copy(alpha = 0.7f), fontSize = 10.sp))
                 }
