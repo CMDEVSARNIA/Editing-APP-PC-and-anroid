@@ -178,11 +178,10 @@ UI at phone size, the same composables the APK runs).
   the last keyframe, so 130–270 ms per still). Dragging and sliders are live because they move a
   cut-out, but scrubbing is still limited by this. A decoder that stays open is the next big speed-up.
 
-- **Android has not been run on a real phone or emulator by the developer tooling.** This build
-  machine has no emulator. Importing and previewing video, pictures and silent clips (with overlays,
-  looks and text) is run under Robolectric in `ImportPreviewTest`, which caught the import crash of
-  0.9.0 (Media3's `CompositionPlayer` needs each source's full duration). Robolectric fakes the
-  decoders, so real playback, export and speed on a phone are still unproven.
+- **Android has been tried on one real phone, by hand.** A video was edited on 0.9.2 with two audio
+  sources mixed, and it went well. The build machine still has no emulator: automated checks run under
+  Robolectric (`ImportPreviewTest`, which caught the import crash of 0.9.0), which fakes the
+  decoders. Phone export, tracking, chroma key and the newer features remain untried on a device.
 - **This is planar tracking, not a 3D camera solve.** After Effects' 3D Camera Tracker reconstructs
   the camera and lets you place things anywhere in a 3D scene; EditForge tracks flat surfaces. For
   text and green-screen clips stuck to walls, screens and signs that covers most real uses. Things
