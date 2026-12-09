@@ -24,6 +24,7 @@ Kotlin toolchain.
 | ![A clip pinned to a tracked surface, with a label following it](design/screens/desktop-surface.png) | <img src="design/screens/phone-tracks.png" width="300"> |
 | ![Three video layers, two text and two audio tracks, and the ratio menu](design/screens/desktop-tracks.png) | <img src="design/screens/phone-background.png" width="300"> |
 | ![A keyframed layer: diamonds on the clip, keyframe controls](design/screens/desktop-keyframes.png) | |
+| ![Dragging a file from the media bin onto the timeline: a ghost shows where it lands](design/screens/desktop-bin-drag.png) | |
 
 Screenshots are rendered by the real app code in `desktop/src/test` (the phone shot is the shared
 UI at phone size, the same composables the APK runs).
@@ -48,8 +49,25 @@ UI at phone size, the same composables the APK runs).
   another does the same. **+ Track** adds an empty one. Each track header has Mute, Hide, Bring
   forward / Send backward (which layer is in front) and Delete. The main track stays at the bottom.
   Every track plays and exports at once: layers composited, text tracks stacked, audio tracks mixed.
-- **Timeline (both apps):** multitrack, CapCut-style fixed center playhead (drag to scrub), tap to
-  select, drag a clip to move it (snaps to the playhead and clip edges, can change track), zoom.
+- **Timeline on Windows (desktop-style):** time runs from the left edge and the playhead moves. Click
+  or drag on the ruler or empty space to move the playhead; drag any clip to move it (snaps to the
+  playhead and clip edges, can change track); drag a clip's end to trim it; right-click a clip for
+  Split, Duplicate, Delete and Ripple delete. The wheel scrolls along time, Ctrl + wheel zooms around
+  the mouse, **Fit** shows the whole project, and the view follows the playhead while playing.
+- **Timeline on the phone:** CapCut's mobile timeline with the playhead fixed in the middle; tap to
+  select, drag a selected clip to move it, drag its ends to trim.
+- **Media bin (Windows):** the left panel holds everything imported into the project, with a
+  thumbnail, length and a dot when it's used. **Import** adds files without touching the timeline;
+  drag a tile onto the timeline (a ghost shows where it lands) or press its **+** to add it at the
+  playhead. Video and pictures dropped on the main track go in at the nearest cut and push the rest
+  along, so the main track stays without gaps; dropped elsewhere they become a layer.
+- **Keyboard (Windows):** Space play/pause, K/L pause/play, ←/→ one frame (Shift: one second), ↑/↓
+  previous/next cut, Home/End, Ctrl+B or S split, Q/W cut before/after the playhead and close the
+  gap, Del delete, Shift+Del ripple delete, Ctrl+D duplicate, Ctrl+Z/Ctrl+Y undo/redo, Ctrl+=/Ctrl+-
+  zoom, Shift+Z fit, Esc deselect. Buttons show their shortcut when the mouse rests on them, and the
+  list is in the inspector when nothing is selected.
+- **Project panel:** with nothing selected the inspector shows the project's name, shape and frame
+  rate (all editable) and the shortcuts.
 - **Edits:** split at playhead, trim, move, duplicate, delete, ripple delete, speed (0.5×–3×, source
   range kept), volume, text clips, add media. **Undo/redo** for everything.
 - **Live sync:** the PC runs a sync server; phones on the same Wi-Fi find it automatically (UDP

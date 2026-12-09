@@ -453,6 +453,44 @@ class Editor internal constructor(
         }
     }
 
+    /**
+     * Puts a clip on [trackId] at [atUs] without covering anything: if that's inside a clip it goes
+     * at that clip's end, and everything after it on the track moves right to make room (CapCut's
+     * main track). One undo step. Returns the new clip's id.
+     */
+    fun insertClip(trackId: String, atUs: Long, durationUs: Long, mediaId: String?, name: String): String = edit("Insert clip") {
+        val t = snapshot().track(trackId)
+        val at = t?.clips?.firstOrNull { atUs > it.startUs && atUs < it.endUs }?.endUs ?: atUs.coerceAtLeast(0)
+        t?.clips?.filter { it.startUs >= at }?.forEach { put("clip:${it.id}", "start", it.startUs + durationUs) }
+        val id = newId()
+        val k = "clip:$id"
+        put(k, "track", trackId); put(k, "media", mediaId); put(k, "name", name)
+        put(k, "start", at); put(k, "in", 0); put(k, "dur", durationUs)
+        put(k, "speed", 1.0); put(k, "volume", 1.0)
+        id
+    }
+
+    /**
+     * CapCut's / Premiere's Q and W: removes the part of the clip before ([before] = true) or after the
+     * playhead [atUs], and slides what follows on the same track left to close the gap. One undo step.
+     * Returns false when [atUs] isn't inside the clip.
+     */
+    fun trimToPlayhead(clipId: String, atUs: Long, before: Boolean): Boolean = edit(if (before) "Trim start to playhead" else "Trim end to playhead") {
+        val p = snapshot()
+        val c = p.clip(clipId) ?: return@edit false
+        if (atUs <= c.startUs || atUs >= c.endUs) return@edit false
+        val removed = if (before) atUs - c.startUs else c.endUs - atUs
+        if (before) {
+            c.keyframes?.let { kf -> putKeyframes(clipId, kf.shifted(-removed)) }
+            put("clip:$clipId", "in", c.inUs + (removed * c.speed).toLong())
+        }
+        put("clip:$clipId", "dur", c.durationUs - removed)
+        p.track(c.trackId)?.clips?.filter { it.id != clipId && it.startUs >= c.endUs }?.forEach {
+            put("clip:${it.id}", "start", it.startUs - removed)
+        }
+        true
+    }
+
     private val projectKey get() = "project:${doc.projectId}"
 
     companion object {

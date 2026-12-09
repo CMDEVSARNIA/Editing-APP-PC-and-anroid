@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import com.editforge.core.media.MediaStore
 import com.editforge.core.model.Media
+import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
 import com.editforge.core.tracking.FrameSource
 import com.editforge.core.tracking.GrayFrame
@@ -167,6 +168,23 @@ class DesktopMediaEngine(
         averageRgb(rgb, s, s, nx, ny)
     }.getOrNull()
 
+    private val thumbs = java.util.concurrent.ConcurrentHashMap<String, ImageBitmap>()
+
+    override suspend fun thumbnail(media: Media): ImageBitmap? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val key = media.sha256 ?: return@withContext null
+        thumbs[key]?.let { return@withContext it }
+        if (media.kind == MediaKind.AUDIO) return@withContext null
+        val file = fileOf(media) ?: return@withContext null
+        val w = THUMB_W; val h = THUMB_H
+        val at = if (media.kind == MediaKind.VIDEO) minOf(1_000_000L, media.durationUs / 3) else 0L
+        runCatching {
+            val bgra = ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-ss", Ffmpeg.secs(at), "-i", file.path, "-frames:v", "1",
+                "-vf", "scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:color=black",
+                "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 30, work)
+            if (bgra.size >= w * h * 4) toBitmap(bgra, w, h).also { thumbs[key] = it } else null
+        }.getOrNull()
+    }
+
     private fun renderFrame(p: Project, t: Long, rough: Boolean = false): ImageBitmap? {
         val (size, bytes) = renderFrameBgra(p, t, rough = rough)
         return if (bytes.size >= size.first * size.second * 4) toBitmap(bytes, size.first, size.second) else null
@@ -310,6 +328,8 @@ class DesktopMediaEngine(
 
     companion object {
         private const val PREVIEW = "Preview: "
+        private const val THUMB_W = 192
+        private const val THUMB_H = 108
 
         /**
          * The project without [c] (its canvas fill kept, if it has one: the clip is made invisible

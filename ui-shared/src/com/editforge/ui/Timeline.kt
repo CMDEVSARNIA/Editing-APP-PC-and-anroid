@@ -1,8 +1,21 @@
 package com.editforge.ui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isAltPressed
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -18,6 +31,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -64,9 +78,90 @@ class TrackActions(
 )
 
 /**
- * The multitrack timeline, CapCut-style: the playhead stays in the middle and you drag the
- * timeline under it. Tap a clip to select it; drag a selected clip to move it (snaps to the
- * playhead and to other clips' edges).
+ * Where the timeline looks: zoom, scroll and its place on screen. Shared with the toolbar (zoom
+ * buttons), the keyboard (zoom, fit, follow the playhead) and the media bin (drops).
+ *
+ * [centered] is CapCut's phone timeline: the playhead stays in the middle and the timeline moves
+ * under it. Otherwise (Windows) it's a desktop editor's: time runs from the left edge and the
+ * playhead moves; the view scrolls with the wheel and follows the playhead while playing.
+ */
+@Stable
+class TimelineView(centered: Boolean = false) {
+    var centered by mutableStateOf(centered)
+    var pxPerSecond by mutableFloatStateOf(60f)
+        private set
+    /** Time at the left edge (when not [centered]). */
+    var scrollUs by mutableLongStateOf(0L)
+        private set
+    internal var widthPx by mutableFloatStateOf(0f)
+    internal var heightPx = 0f
+    internal var originInRoot = Offset.Zero
+    internal var density = 1f
+    /** Media being dragged in from the bin, drawn as a ghost where it would land. */
+    var incoming by mutableStateOf<Incoming?>(null)
+
+    class Incoming(val mediaId: String, val kind: com.editforge.core.model.MediaKind, val durationUs: Long, val name: String) {
+        var root by mutableStateOf(Offset.Zero)
+    }
+
+    fun originUs(playheadUs: Long): Long =
+        if (centered) playheadUs - (widthPx / 2f / pxPerSecond * 1_000_000).roundToLong() else scrollUs
+    fun x(us: Long, playheadUs: Long): Float = (us - originUs(playheadUs)) / 1_000_000f * pxPerSecond
+    fun us(x: Float, playheadUs: Long): Long = (originUs(playheadUs) + (x / pxPerSecond * 1_000_000).roundToLong()).coerceAtLeast(0)
+
+    /** Zooms by [factor], keeping the time at [anchorX] (pixels from the left) where it is. */
+    fun zoomBy(factor: Float, anchorX: Float, playheadUs: Long) {
+        val at = us(anchorX, playheadUs)
+        pxPerSecond = (pxPerSecond * factor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+        if (!centered) scrollUs = (at - (anchorX / pxPerSecond * 1_000_000).roundToLong()).coerceAtLeast(0)
+    }
+    /** Zoom buttons and keys: around the playhead when it's on screen, else around the left edge. */
+    fun zoomAroundPlayhead(factor: Float, playheadUs: Long) =
+        zoomBy(factor, x(playheadUs, playheadUs).takeIf { it in 0f..widthPx } ?: 0f, playheadUs)
+    /** The whole project fits the width. */
+    fun fit(durationUs: Long) {
+        if (widthPx <= 0f || durationUs <= 0) return
+        pxPerSecond = (widthPx * 0.94f / (durationUs / 1_000_000f)).coerceIn(MIN_ZOOM, MAX_ZOOM)
+        scrollUs = 0
+    }
+    fun panBy(px: Float, durationUs: Long) {
+        if (centered) return
+        scrollUs = (scrollUs + (px / pxPerSecond * 1_000_000).roundToLong()).coerceIn(0, durationUs.coerceAtLeast(0))
+    }
+    /** Scrolls so [us] is on screen (keys, playback): a page at a time, like a desktop editor. */
+    fun reveal(us: Long) {
+        if (centered || widthPx <= 0f) return
+        val px = x(us, us)
+        if (px < 0f || px > widthPx * 0.95f) scrollUs = (us - (widthPx * 0.1f / pxPerSecond * 1_000_000).roundToLong()).coerceAtLeast(0)
+    }
+
+    /** Where media dropped at [root] (window coordinates) would go: the track under it (null: none) and the time. */
+    fun dropAt(p: Project, root: Offset, playheadUs: Long, durationUs: Long): Pair<Track?, Long>? {
+        val local = root - originInRoot
+        if (local.x < 0 || local.x > widthPx || local.y < 0 || local.y > heightPx) return null
+        val raw = us(local.x, playheadUs)
+        val ghost = Clip("", "", null, "", raw, 0, durationUs, 1.0, 1.0, null)
+        return trackAt(p, local.y, density) to snap(p, ghost, raw, playheadUs, pxPerSecond)
+    }
+
+    companion object { const val MIN_ZOOM = 0.5f; const val MAX_ZOOM = 600f }
+}
+
+/** Right-click menu actions on a timeline clip. */
+class ClipMenu(
+    val split: (String) -> Unit,
+    val duplicate: (String) -> Unit,
+    val delete: (String) -> Unit,
+    val rippleDelete: (String) -> Unit,
+)
+
+private enum class TimelineGrab { MOVE, TRIM_START, TRIM_END, SCRUB }
+
+/**
+ * The multitrack timeline. Click a clip to select it and drag it to move it (snaps to the playhead
+ * and other clips' edges, can change track); drag a clip's end to trim it; click or drag elsewhere
+ * to move the playhead. Ctrl + wheel zooms; the wheel scrolls (see [TimelineView]). Right-click a
+ * clip for its menu.
  */
 @Composable
 fun Timeline(
@@ -77,75 +172,128 @@ fun Timeline(
     selectedClipId: String?,
     onSelect: (String?) -> Unit,
     onMoveClip: (clipId: String, startUs: Long, trackId: String) -> Unit,
-    pxPerSecond: Float,
+    view: TimelineView,
     modifier: Modifier = Modifier,
     trackActions: TrackActions? = null,
-    /** True while the timeline is being dragged under the playhead (the viewer can show rough frames). */
+    /** True while the playhead is being dragged (the viewer can show rough frames). */
     onScrub: (Boolean) -> Unit = {},
+    /** Trims a clip: new start, source in-point and length. Null: no trim handles. */
+    onTrim: ((clipId: String, startUs: Long, inUs: Long, durationUs: Long) -> Unit)? = null,
+    menu: ClipMenu? = null,
+    /** True when the tracks don't fit and the plain wheel should scroll them up and down instead of along time. */
+    tracksOverflow: () -> Boolean = { false },
 ) {
     // Room for every label on screen (ruler, clips, track names): a small cache re-lays them out every frame.
     val measurer = rememberTextMeasurer(cacheSize = 256)
-    var preview by remember { mutableStateOf<Triple<String, Long, String>?>(null) } // clipId, startUs, trackId
-    val shown = preview?.let { (id, start, track) ->
-        val c = project.clip(id)
-        if (c == null) project else project.copy(tracks = project.tracks.map { t ->
-            val others = t.clips.filter { it.id != id }
-            t.copy(clips = if (t.id == track) others + c.copy(startUs = start, trackId = track) else others)
+    var preview by remember { mutableStateOf<Clip?>(null) } // a clip being moved or trimmed, where it would end up
+    val shown = preview?.let { c ->
+        project.copy(tracks = project.tracks.map { t ->
+            val others = t.clips.filter { it.id != c.id }
+            t.copy(clips = if (t.id == c.trackId) others + c else others)
         })
     } ?: project
+    var menuAt by remember { mutableStateOf<Pair<Offset, String>?>(null) }
     val p by rememberUpdatedState(project)
     val phNow by rememberUpdatedState(playhead)
     val sel by rememberUpdatedState(selectedClipId)
-    val zoom by rememberUpdatedState(pxPerSecond)
+    val trim by rememberUpdatedState(onTrim)
+    val overflow by rememberUpdatedState(tracksOverflow)
     val heightDp = RULER_DP + (project.tracks.size.coerceAtLeast(1)) * (TRACK_DP + GAP_DP) + 8 +
         (if (trackActions != null) ADD_ROW_DP else 0)
 
     Row(modifier.fillMaxWidth().height(heightDp.dp)) {
     if (trackActions != null) TrackHeaders(project, trackActions)
+    androidx.compose.foundation.layout.Box(Modifier.weight(1f).fillMaxHeight()) {
     Canvas(
         Modifier
-            .weight(1f)
-            .fillMaxHeight()
-            .pointerInput(Unit) {
-                detectTapGestures { pos ->
-                    val ph = phNow()
-                    val hit = hitTest(p, ph, zoom, pos, size.width.toFloat(), density)
-                    onSelect(hit?.id)
-                    if (hit == null && pos.y < RULER_DP * density) onPlayhead(xToUs(pos.x, ph, zoom, size.width.toFloat()))
+            .fillMaxSize()
+            .clipToBounds() // scrolled-away clips must not draw over the track headers or past the edge
+            .testTag("timeline")
+            .onGloballyPositioned { view.originInRoot = it.positionInRoot(); view.widthPx = it.size.width.toFloat(); view.heightPx = it.size.height.toFloat() }
+            .pointerInput(view) {
+                view.density = density
+                awaitPointerEventScope {
+                    while (true) {
+                        val e = awaitPointerEvent()
+                        if (e.type != PointerEventType.Scroll) continue
+                        val ch = e.changes.firstOrNull() ?: continue
+                        val d = ch.scrollDelta
+                        when {
+                            e.keyboardModifiers.isCtrlPressed -> {
+                                view.zoomBy(if (d.y + d.x < 0) 1.2f else 1 / 1.2f, ch.position.x, phNow()); ch.consume()
+                            }
+                            view.centered -> {}
+                            d.x != 0f || e.keyboardModifiers.isShiftPressed || e.keyboardModifiers.isAltPressed || !overflow() -> {
+                                view.panBy((if (d.x != 0f) d.x else d.y) * 60f * density, p.durationUs); ch.consume()
+                            }
+                        }
+                    }
                 }
             }
-            .pointerInput(Unit) {
-                var dragging: Clip? = null
-                var dragStartUs = 0L
-                var accumulated = 0f
-                var targetTrack = ""
-                detectDragGestures(
-                    onDragStart = { pos ->
-                        val hit = hitTest(p, phNow(), zoom, pos, size.width.toFloat(), density)
-                        dragging = hit?.takeIf { it.id == sel }
-                        dragStartUs = dragging?.startUs ?: 0
-                        targetTrack = dragging?.trackId ?: ""
-                        accumulated = 0f
-                        if (dragging == null) onScrub(true)
-                    },
-                    onDragEnd = {
-                        preview?.let { (id, start, track) -> onMoveClip(id, start, track) }
-                        preview = null
-                        dragging = null
-                        onScrub(false)
-                    },
-                    onDragCancel = { preview = null; dragging = null; onScrub(false) },
-                ) { change, drag ->
-                    change.consume()
-                    val c = dragging
-                    if (c == null) {
-                        onPlayhead((phNow() - (drag.x / zoom * 1_000_000).roundToLong()).coerceIn(0, p.durationUs))
-                    } else {
-                        accumulated += drag.x
-                        trackAt(p, change.position.y, density)?.takeIf { compatible(it.kind, p.track(c.trackId)?.kind) }
-                            ?.let { targetTrack = it.id }
-                        val raw = dragStartUs + (accumulated / zoom * 1_000_000).roundToLong()
-                        preview = Triple(c.id, snap(p, c, raw, phNow(), zoom), targetTrack)
+            .pointerInput(view) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val ph0 = phNow()
+                    val hit = hitTest(p, view, ph0, down.position, density)
+                    if (currentEvent.buttons.isSecondaryPressed) {
+                        if (hit != null && menu != null) { onSelect(hit.id); menuAt = down.position to hit.id }
+                        return@awaitEachGesture
+                    }
+                    // Trim: the outer 8 px of a clip (only the selected one on a phone).
+                    val edge = hit?.takeIf { trim != null && (!view.centered || it.id == sel) }?.let { c ->
+                        val l = view.x(c.startUs, ph0); val r = view.x(c.endUs, ph0)
+                        val zone = minOf(8 * density, (r - l) / 4)
+                        when { down.position.x - l < zone -> TimelineGrab.TRIM_START; r - down.position.x < zone -> TimelineGrab.TRIM_END; else -> null }
+                    }
+                    val grab = when {
+                        edge != null -> edge
+                        // On a phone a drag scrolls the timeline unless the clip is already selected.
+                        hit != null && (!view.centered || hit.id == sel) -> TimelineGrab.MOVE
+                        else -> TimelineGrab.SCRUB
+                    }
+                    if (hit != null) onSelect(hit.id)
+                    else {
+                        onSelect(null)
+                        // A desktop click on empty space or the ruler puts the playhead there; a phone's only on the ruler.
+                        if (!view.centered || down.position.y < RULER_DP * density) onPlayhead(view.us(down.position.x, ph0).coerceAtMost(p.durationUs))
+                    }
+                    val c = if (grab == TimelineGrab.SCRUB) null else hit
+                    var moved = false
+                    var targetTrack = c?.trackId ?: ""
+                    var scrubbing = false
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!ch.pressed) break
+                        val dx = ch.position.x - down.position.x
+                        if (!moved && (ch.position - down.position).getDistance() < viewConfiguration.touchSlop && grab != TimelineGrab.SCRUB) continue
+                        if (!moved && grab == TimelineGrab.SCRUB && view.centered && (ch.position - down.position).getDistance() < viewConfiguration.touchSlop) continue
+                        moved = true
+                        ch.consume()
+                        val zoom = view.pxPerSecond
+                        val du = (dx / zoom * 1_000_000).roundToLong()
+                        when (grab) {
+                            TimelineGrab.SCRUB -> {
+                                if (!scrubbing) { scrubbing = true; onScrub(true) }
+                                val t = if (view.centered) phNow() - ((ch.position.x - ch.previousPosition.x) / zoom * 1_000_000).roundToLong()
+                                    else view.us(ch.position.x, phNow())
+                                onPlayhead(t.coerceIn(0, p.durationUs))
+                            }
+                            TimelineGrab.MOVE -> {
+                                c!!
+                                trackAt(p, ch.position.y, density)?.takeIf { compatible(it.kind, p.track(c.trackId)?.kind) }?.let { targetTrack = it.id }
+                                preview = c.copy(startUs = snap(p, c, c.startUs + du, phNow(), zoom), trackId = targetTrack)
+                            }
+                            TimelineGrab.TRIM_START, TimelineGrab.TRIM_END -> preview = trimmed(p, c!!, grab == TimelineGrab.TRIM_START, du, phNow(), zoom)
+                        }
+                    }
+                    if (scrubbing) onScrub(false)
+                    val done = preview
+                    preview = null
+                    if (done != null && moved) when (grab) {
+                        TimelineGrab.MOVE -> onMoveClip(done.id, done.startUs, done.trackId)
+                        TimelineGrab.TRIM_START, TimelineGrab.TRIM_END -> trim?.invoke(done.id, done.startUs, done.inUs, done.durationUs)
+                        TimelineGrab.SCRUB -> {}
                     }
                 }
             },
@@ -153,14 +301,16 @@ fun Timeline(
         val w = size.width
         val d = density
         val ph = playhead()
-        val centerX = w / 2f
-        fun x(us: Long) = centerX + (us - ph) / 1_000_000f * zoom
+        val zoom = view.pxPerSecond
+        val origin = view.originUs(ph)
+        fun x(us: Long) = (us - origin) / 1_000_000f * zoom
 
-        // Ruler: a tick every second, labels every 5 s (or 1 s when zoomed in).
-        val labelEvery = if (zoom > 160) 1 else if (zoom > 40) 5 else 15
-        val firstSec = ((ph / 1_000_000f) - centerX / zoom).toInt().coerceAtLeast(0)
-        val lastSec = ((ph / 1_000_000f) + centerX / zoom).toInt() + 1
-        for (s in firstSec..lastSec) {
+        // Ruler: ticks a sensible distance apart, labels on the major ones.
+        val stepS = listOf(1, 2, 5, 10, 15, 30, 60, 120, 300, 600).firstOrNull { it * zoom >= 14 * d } ?: 600
+        val labelEvery = listOf(1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800).first { it % stepS == 0 && it * zoom >= 64 * d }
+        val firstSec = (origin / 1_000_000).toInt().coerceAtLeast(0) / stepS * stepS
+        val lastSec = ((origin + (w / zoom * 1_000_000).toLong()) / 1_000_000).toInt() + 1
+        for (s in firstSec..lastSec step stepS) {
             val tx = x(s * 1_000_000L)
             val major = s % labelEvery == 0
             drawLine(Mist.copy(alpha = if (major) 0.6f else 0.25f), Offset(tx, RULER_DP * d - (if (major) 8 else 4) * d),
@@ -187,10 +337,17 @@ fun Timeline(
                 }
                 val r = CornerRadius(6 * d)
                 val inset = 2 * d
-                drawRoundRect(brush, Offset(left + inset, top + inset), Size((right - left - 2 * inset).coerceAtLeast(2f), h - 2 * inset), r,
+                val cw = (right - left - 2 * inset).coerceAtLeast(2f)
+                drawRoundRect(brush, Offset(left + inset, top + inset), Size(cw, h - 2 * inset), r,
                     alpha = if (track.hidden || (track.muted && track.kind == TrackKind.AUDIO)) 0.35f else 1f)
-                if (selected) drawRoundRect(Snow, Offset(left + inset, top + inset), Size((right - left - 2 * inset).coerceAtLeast(2f), h - 2 * inset), r,
-                    style = Stroke(2.5f * d))
+                if (selected) {
+                    drawRoundRect(Snow, Offset(left + inset, top + inset), Size(cw, h - 2 * inset), r, style = Stroke(2.5f * d))
+                    // Trim handles.
+                    if (onTrim != null && cw > 16 * d) {
+                        drawRoundRect(Snow, Offset(left + inset, top + inset), Size(5 * d, h - 2 * inset), CornerRadius(3 * d))
+                        drawRoundRect(Snow, Offset(right - inset - 5 * d, top + inset), Size(5 * d, h - 2 * inset), CornerRadius(3 * d))
+                    }
+                }
                 // Keyframes: small diamonds along the bottom of the clip.
                 clip.keyframes?.frames?.forEach { k ->
                     val kx = x(clip.startUs + k.offsetUs)
@@ -200,11 +357,11 @@ fun Timeline(
                         if (selected) Snow else Ink.copy(alpha = 0.75f))
                 }
                 val label = clip.text ?: clip.name
-                val textW = (right - left - 14 * d).toInt()
+                val textW = (right - left - 20 * d).toInt()
                 if (textW > 12) clipRect(left, top, right, top + h) {
-                    drawText(measurer, label, Offset(left + 8 * d, top + 6 * d), TextStyle(color = Ink, fontSize = 11.sp),
+                    drawText(measurer, label, Offset(maxOf(left, 0f) + 10 * d, top + 6 * d), TextStyle(color = Ink, fontSize = 11.sp),
                         overflow = TextOverflow.Ellipsis, maxLines = 1, size = Size(textW.toFloat(), 18 * d))
-                    if (clip.speed != 1.0) drawText(measurer, "${trimNum(clip.speed)}×", Offset(left + 8 * d, top + h - 20 * d),
+                    if (clip.speed != 1.0) drawText(measurer, "${trimNum(clip.speed)}×", Offset(maxOf(left, 0f) + 10 * d, top + h - 20 * d),
                         TextStyle(color = Ink.copy(alpha = 0.7f), fontSize = 10.sp))
                 }
             }
@@ -215,15 +372,68 @@ fun Timeline(
                 size = Size(60 * d, 15 * d))
         }
 
-        // Playhead (coral, like the logo).
-        val bottom = (RULER_DP + p.tracks.size * (TRACK_DP + GAP_DP)) * d
-        drawLine(Coral, Offset(centerX, 4 * d), Offset(centerX, bottom), strokeWidth = 2 * d)
-        val head = Path().apply {
-            moveTo(centerX - 6 * d, 2 * d); lineTo(centerX + 6 * d, 2 * d); lineTo(centerX + 6 * d, 9 * d)
-            lineTo(centerX, 14 * d); lineTo(centerX - 6 * d, 9 * d); close()
+        // Media dragged in from the bin: where it would land.
+        view.incoming?.let { inc ->
+            view.dropAt(p, inc.root, ph, inc.durationUs)?.let { (track, start) ->
+                val i = track?.let { t -> shown.displayTracks.indexOfFirst { it.id == t.id } } ?: -1
+                val top = if (i >= 0) (RULER_DP + i * (TRACK_DP + GAP_DP)) * d else (RULER_DP + shown.displayTracks.size * (TRACK_DP + GAP_DP)) * d
+                val left = x(start); val right = x(start + inc.durationUs)
+                drawRoundRect(Snow.copy(alpha = 0.25f), Offset(left, top), Size((right - left).coerceAtLeast(4 * d), TRACK_DP * d), CornerRadius(6 * d))
+                drawRoundRect(Snow, Offset(left, top), Size((right - left).coerceAtLeast(4 * d), TRACK_DP * d), CornerRadius(6 * d), style = Stroke(1.5f * d))
+                drawLine(Snow, Offset(left, RULER_DP * d), Offset(left, size.height), strokeWidth = 1f * d)
+            }
         }
-        drawPath(head, Coral)
+
+        // Playhead (coral, like the logo).
+        val px = x(ph)
+        val bottom = (RULER_DP + p.tracks.size * (TRACK_DP + GAP_DP)) * d
+        if (px >= -8 * d && px <= w + 8 * d) {
+            drawLine(Coral, Offset(px, 4 * d), Offset(px, bottom), strokeWidth = 2 * d)
+            val head = Path().apply {
+                moveTo(px - 6 * d, 2 * d); lineTo(px + 6 * d, 2 * d); lineTo(px + 6 * d, 9 * d)
+                lineTo(px, 14 * d); lineTo(px - 6 * d, 9 * d); close()
+            }
+            drawPath(head, Coral)
+        }
     }
+    menuAt?.let { (at, id) ->
+        androidx.compose.foundation.layout.Box(Modifier.offset { androidx.compose.ui.unit.IntOffset(at.x.toInt(), at.y.toInt()) }) {
+            DropdownMenu(true, { menuAt = null }) {
+                val m = menu ?: return@DropdownMenu
+                val c = project.clip(id)
+                val ph = playhead()
+                @Composable fun item(label: String, keys: String, enabled: Boolean = true, f: (String) -> Unit) =
+                    DropdownMenuItem(text = { Row { Text(label); Spacer(Modifier.width(24.dp)); Grow(); Text(keys, color = Mist, fontSize = 12.sp) } },
+                        enabled = enabled, onClick = { menuAt = null; f(id) })
+                item("Split at playhead", "Ctrl+B", c != null && ph > c.startUs && ph < c.endUs, m.split)
+                item("Duplicate", "Ctrl+D", f = m.duplicate)
+                item("Delete", "Del", f = m.delete)
+                item("Ripple delete", "Shift+Del", f = m.rippleDelete)
+            }
+        }
+    }
+    }
+    }
+}
+
+/** The clip with its start ([start] = true) or end moved by [deltaUs], kept to its media and snapped. */
+private fun trimmed(p: Project, c: Clip, start: Boolean, deltaUs: Long, playheadUs: Long, zoom: Float): Clip {
+    val minDur = 100_000L
+    val m = p.mediaOf(c)
+    val bounded = m != null && m.kind != com.editforge.core.model.MediaKind.IMAGE && m.durationUs > 0
+    val threshold = (10 / zoom * 1_000_000).roundToLong()
+    val edges = buildList { add(0L); add(playheadUs); p.tracks.flatMap { it.clips }.filter { it.id != c.id }.forEach { add(it.startUs); add(it.endUs) } }
+    fun snapTo(t: Long) = edges.minByOrNull { kotlin.math.abs(it - t) }?.takeIf { kotlin.math.abs(it - t) <= threshold } ?: t
+    return if (start) {
+        var s = snapTo(c.startUs + deltaUs)
+        s = s.coerceIn(0, c.endUs - minDur)
+        if (bounded) s = s.coerceAtLeast(c.startUs - (c.inUs / c.speed).toLong())
+        val d = s - c.startUs
+        c.copy(startUs = s, inUs = (c.inUs + d * c.speed).toLong().coerceAtLeast(0), durationUs = c.durationUs - d)
+    } else {
+        var e = snapTo(c.endUs + deltaUs).coerceAtLeast(c.startUs + minDur)
+        if (bounded) e = e.coerceAtMost(c.startUs + ((m!!.durationUs - c.inUs) / c.speed).toLong())
+        c.copy(durationUs = (e - c.startUs).coerceAtLeast(minDur))
     }
 }
 
@@ -281,15 +491,12 @@ private fun TrackHeader(p: Project, t: Track, a: TrackActions) {
 
 private fun trimNum(v: Double) = if (v % 1.0 == 0.0) v.toInt().toString() else "%.1f".format(v)
 
-private fun xToUs(x: Float, playheadUs: Long, zoom: Float, width: Float) =
-    (playheadUs + ((x - width / 2f) / zoom * 1_000_000).roundToLong()).coerceAtLeast(0)
-
 private fun trackAt(p: Project, y: Float, density: Float) =
     p.displayTracks.getOrNull(((y / density - RULER_DP) / (TRACK_DP + GAP_DP)).toInt().takeIf { y / density >= RULER_DP } ?: -1)
 
-private fun hitTest(p: Project, playheadUs: Long, zoom: Float, pos: Offset, width: Float, density: Float): Clip? {
+private fun hitTest(p: Project, view: TimelineView, playheadUs: Long, pos: Offset, density: Float): Clip? {
     val track = trackAt(p, pos.y, density) ?: return null
-    val us = xToUs(pos.x, playheadUs, zoom, width)
+    val us = view.us(pos.x, playheadUs)
     return track.clips.lastOrNull { us in it }
 }
 

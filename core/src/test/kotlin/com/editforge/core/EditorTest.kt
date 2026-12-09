@@ -37,6 +37,45 @@ class EditorTest {
         assertNull(e.splitClip(clip, atUs = 999))
     }
 
+    @Test fun `Q and W trim to the playhead and close the gap`() {
+        val (ws, id) = newProject()
+        val e = ws.editor(id)
+        val main = e.snapshot().tracks.first().id
+        val a = e.addClip(main, 0, 4_000_000, inUs = 1_000_000)
+        val b = e.addClip(main, 4_000_000, 3_000_000)
+        val other = e.addClip(e.snapshot().tracks.first { it.kind == TrackKind.TEXT }.id, 5_000_000, 1_000_000, text = "stays")
+        // Q at 1 s: the first second goes, the clip shows source from 2 s, B slides left by 1 s.
+        assertTrue(e.trimToPlayhead(a, 1_000_000, before = true))
+        var p = e.snapshot()
+        assertEquals(0L, p.clip(a)!!.startUs); assertEquals(3_000_000, p.clip(a)!!.durationUs); assertEquals(2_000_000, p.clip(a)!!.inUs)
+        assertEquals(3_000_000, p.clip(b)!!.startUs)
+        assertEquals("other tracks don't move", 5_000_000, p.clip(other)!!.startUs)
+        // W at 2 s: the last second of A goes, B slides left again.
+        assertTrue(e.trimToPlayhead(a, 2_000_000, before = false))
+        p = e.snapshot()
+        assertEquals(2_000_000, p.clip(a)!!.durationUs); assertEquals(2_000_000, p.clip(a)!!.inUs)
+        assertEquals(2_000_000, p.clip(b)!!.startUs)
+        assertEquals(false, e.trimToPlayhead(a, 2_500_000, before = true))
+        // Each is one undo step.
+        e.undo(); assertEquals(3_000_000, e.snapshot().clip(b)!!.startUs)
+        e.undo(); assertEquals(4_000_000, e.snapshot().clip(b)!!.startUs); assertEquals(4_000_000, e.snapshot().clip(a)!!.durationUs)
+    }
+
+    @Test fun `insert on the main track makes room`() {
+        val (ws, id) = newProject()
+        val e = ws.editor(id)
+        val main = e.snapshot().tracks.first().id
+        val a = e.addClip(main, 0, 4_000_000)
+        val b = e.addClip(main, 4_000_000, 3_000_000)
+        val c = e.insertClip(main, 1_000_000, 2_000_000, null, "In") // inside A: goes after A
+        val p = e.snapshot()
+        assertEquals(4_000_000, p.clip(c)!!.startUs)
+        assertEquals(6_000_000, p.clip(b)!!.startUs)
+        assertEquals(0L, p.clip(a)!!.startUs)
+        e.undo()
+        assertEquals(4_000_000, e.snapshot().clip(b)!!.startUs); assertNull(e.snapshot().clip(c))
+    }
+
     @Test fun `undo and redo restore exactly`() {
         val (ws, id) = newProject()
         val e = ws.editor(id)

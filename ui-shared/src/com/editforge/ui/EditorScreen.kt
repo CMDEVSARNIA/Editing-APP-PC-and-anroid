@@ -1,5 +1,8 @@
 package com.editforge.ui
 
+import androidx.compose.ui.input.key.Key
+import kotlin.math.roundToLong
+
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.focus.onFocusChanged
@@ -83,6 +86,8 @@ fun EditorScreen(
     initialTab: InspectorTab? = null,
     /** Shown in the viewer while there is no [engine] (e.g. the PC has no FFmpeg yet): what's wrong and how to fix it. */
     noEngine: (@Composable () -> Unit)? = null,
+    /** Pick files and add them to the project's media bin only. Null: no Import button in the bin. */
+    onImportMedia: (() -> Unit)? = null,
 ) {
     val revision by workspace.revision.collectAsState()
     val peers by hub.peers.collectAsState()
@@ -95,7 +100,8 @@ fun EditorScreen(
     val playing by (engine?.playing ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
     val exportState by (engine?.export ?: remember { kotlinx.coroutines.flow.MutableStateFlow<ExportState?>(null) }).collectAsState()
     val transfers by hub.transfers.collectAsState()
-    LaunchedEffect(engine, playing) { if (playing && engine != null) engine.position.collect { playheadState.longValue = it } }
+    val view = remember { TimelineView() }
+    LaunchedEffect(engine, playing) { if (playing && engine != null) engine.position.collect { playheadState.longValue = it; view.reveal(it) } }
     // Paused: show the real frame under the playhead, re-rendered after every edit.
     // While the timeline is dragged the viewer shows quick rough frames; the exact one follows on release.
     val scrubbing = remember { mutableStateOf(false) }
@@ -110,7 +116,6 @@ fun EditorScreen(
     DisposableEffect(Unit) { onDispose { EditorKeys.togglePlay = null; EditorKeys.typing = false } }
     val missing = remember(project, revision) { engine?.missing(project).orEmpty() }
     var selected by remember { mutableStateOf(initialClip) }
-    var zoom by remember { mutableFloatStateOf(60f) }
     var inspectorTab by remember { mutableStateOf(initialTab) }
     val clip = selected?.let { project.clip(it) }
     LaunchedEffect(clip == null) { if (clip == null) selected = null }
@@ -148,7 +153,7 @@ fun EditorScreen(
     val actions = EditActions(
         canUndo = editor.canUndo, canRedo = editor.canRedo,
         undo = { editor.undo() }, redo = { editor.redo() },
-        split = { clip?.let { c -> editor.splitClip(c.id, playheadNow())?.let { selected = it } } },
+        split = { clipAtPlayhead(project, clip, playheadNow())?.let { c -> editor.splitClip(c.id, playheadNow())?.let { selected = it } } },
         delete = { clip?.let { editor.deleteClip(it.id) }; selected = null },
         duplicate = { clip?.let { c -> editor.duplicateClip(c.id)?.let { selected = it } } },
         addText = {
@@ -172,6 +177,7 @@ fun EditorScreen(
         },
         setAspect = { w, h -> editor.setAspect(w, h) },
         hasClip = clip != null,
+        canSplit = clipAtPlayhead(project, clip, playheadState.longValue) != null,
         export = engine?.let { e -> { e.startExport(project) } },
         togglePlay = engine?.let { togglePlay },
         playing = playing,
@@ -184,18 +190,55 @@ fun EditorScreen(
         move = { t, up -> editor.moveTrack(t.id, up) },
         delete = { t -> if (clip?.trackId == t.id) selected = null; editor.deleteTrack(t.id) },
     )
+    val clipMenu = ClipMenu(
+        split = { id -> editor.splitClip(id, playheadNow())?.let { selected = it } },
+        duplicate = { id -> editor.duplicateClip(id)?.let { selected = it } },
+        delete = { id -> editor.deleteClip(id); selected = null },
+        rippleDelete = { id -> editor.rippleDelete(id); selected = null },
+    )
+    // Keyboard (the desktop window forwards keys here): always the current project, playhead and selection.
+    val keys: (KeyPress) -> Boolean = { k -> editorKey(k, project, editor, clip, playheadNow(), view,
+        setPlayhead = { t -> setPlayhead(t); view.reveal(t) }, select = { selected = it }, togglePlay = togglePlay,
+        play = { if (!playing) engine?.play(project, playheadNow()) }, pause = { engine?.pause() }) }
+    SideEffect { EditorKeys.handle = keys }
+    DisposableEffect(Unit) { onDispose { EditorKeys.handle = null } }
+    val tracksScroll = rememberScrollState()
+    // From the media bin: "+" (track null: the main track for pictures and video) or a drop on the timeline.
+    val placeMedia: (com.editforge.core.model.Media, com.editforge.core.model.Track?, Long, Boolean) -> Unit = { m, track, at0, dropped ->
+        val dur = m.durationUs.coerceAtLeast(100_000)
+        val name = m.name.substringBeforeLast('.')
+        val main = project.mainTrack
+        val id = when {
+            m.kind != com.editforge.core.model.MediaKind.AUDIO && main != null && (!dropped || track?.id == main.id) ->
+                // The main track stays gap-free: in at the cut nearest the point, never past its end.
+                editor.insertClip(main.id, at0.coerceAtMost(main.clips.maxOfOrNull { it.endUs } ?: 0L), dur, m.id, name)
+            else -> {
+                val aimed = track?.id?.takeIf { dropped && track.id != main?.id } ?: Editor.NEW_LAYER
+                editor.addClip(editor.laneForImport(aimed, m.kind, at0, at0 + dur), at0, dur, m.id, name)
+            }
+        }
+        selected = id
+    }
     val timeline = @Composable { mod: Modifier ->
         Timeline(project, playheadNow, setPlayhead, selected, { selected = it },
-            { id, start, track -> editor.dropClip(id, start, track) }, zoom, mod, trackActions, onScrub = { scrubbing.value = it })
+            { id, start, track -> editor.dropClip(id, start, track) }, view, mod, trackActions, onScrub = { scrubbing.value = it },
+            onTrim = { id, start, inUs, dur -> editor.trimClip(id, start, inUs, dur) }, menu = clipMenu,
+            tracksOverflow = { tracksScroll.maxValue > 0 })
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {
         val wide = maxWidth > 840.dp
+        SideEffect { view.centered = !wide }
+        var showBin by remember(maxWidth > 1100.dp) { mutableStateOf(maxWidth > 1100.dp) }
         val timelineMax = maxHeight * 0.42f
         Column(Modifier.fillMaxSize()) {
             TopBar(project, logo, live, peers.isNotEmpty(), wide, actions, onBack)
             if (wide) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
+                    if (showBin) MediaBin(project, engine, view, onImportMedia, onAdd = { m -> placeMedia(m, null, playheadNow(), false) },
+                        onDrop = { m, root -> view.dropAt(project, root, playheadNow(), m.durationUs)?.let { (track, at) -> placeMedia(m, track, at, true) } },
+                        onHide = { showBin = false }, modifier = Modifier.width(250.dp).fillMaxHeight())
+                    else MediaBinTab({ showBin = true })
                     Preview(project, playheadNow, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay, noEngine)
                     inspector(Modifier.width(300.dp).fillMaxHeight())
                 }
@@ -205,10 +248,11 @@ fun EditorScreen(
                         EditTools(actions)
                         Grow()
                         PlayheadTime(project, playheadNow, withFrames = true)
-                        TextButton(onClick = { zoom = (zoom / 1.5f).coerceAtLeast(8f) }) { Text("−", color = Snow) }
-                        TextButton(onClick = { zoom = (zoom * 1.5f).coerceAtMost(600f) }) { Text("+", color = Snow) }
+                        Hint("Zoom out (Ctrl + wheel, Ctrl+-)") { TextButton(onClick = { view.zoomAroundPlayhead(1 / 1.5f, playheadNow()) }) { Text("−", color = Snow) } }
+                        Hint("Zoom in (Ctrl + wheel, Ctrl+=)") { TextButton(onClick = { view.zoomAroundPlayhead(1.5f, playheadNow()) }) { Text("+", color = Snow) } }
+                        Hint("Fit the whole project (Shift+Z)") { TextButton(onClick = { view.fit(project.durationUs) }) { Text("Fit", color = Snow, fontSize = 13.sp) } }
                     }
-                    Box(Modifier.padding(top = 6.dp).heightIn(max = timelineMax).verticalScroll(rememberScrollState())) { timeline(Modifier) }
+                    Box(Modifier.padding(top = 6.dp).heightIn(max = timelineMax).verticalScroll(tracksScroll)) { timeline(Modifier) }
                 }
             } else {
                 Preview(project, playheadNow, engine, missing, transfers, Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), overlay, noEngine)
@@ -221,7 +265,7 @@ fun EditorScreen(
                     TextButton(onClick = actions.redo, enabled = actions.canRedo) { Text("Redo") }
                 }
                 Box(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(vertical = 8.dp).heightIn(max = 210.dp)
-                    .verticalScroll(rememberScrollState())) { timeline(Modifier.padding(start = 6.dp)) }
+                    .verticalScroll(tracksScroll)) { timeline(Modifier.padding(start = 6.dp)) }
                 if (clip != null) inspector(Modifier.fillMaxWidth().height(220.dp))
                 Row(Modifier.fillMaxWidth().background(NightLow).horizontalScroll(rememberScrollState()).padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) { EditTools(actions) }
@@ -293,7 +337,7 @@ private class EditActions(
     val canUndo: Boolean, val canRedo: Boolean, val undo: () -> Unit, val redo: () -> Unit,
     val split: () -> Unit, val delete: () -> Unit, val duplicate: () -> Unit,
     val addText: () -> Unit, val import: () -> Unit, val importOverlay: () -> Unit, val importAudio: () -> Unit,
-    val setAspect: (Int, Int) -> Unit, val hasClip: Boolean,
+    val setAspect: (Int, Int) -> Unit, val hasClip: Boolean, val canSplit: Boolean = hasClip,
     val export: (() -> Unit)?, val togglePlay: (() -> Unit)?, val playing: Boolean,
 )
 
@@ -315,8 +359,8 @@ private fun TopBar(project: Project, logo: Painter, live: String, connected: Boo
         RatioButton(project, a.setAspect)
         if (wide) {
             LivePill(live, connected)
-            QuietButton("Undo", a.undo, a.canUndo)
-            QuietButton("Redo", a.redo, a.canRedo)
+            QuietButton("Undo", a.undo, a.canUndo, hint = "Undo (Ctrl+Z)")
+            QuietButton("Redo", a.redo, a.canRedo, hint = "Redo (Ctrl+Y)")
         }
         EmberButton("Export", onClick = { a.export?.invoke() }, enabled = a.export != null)
     }
@@ -324,13 +368,13 @@ private fun TopBar(project: Project, logo: Painter, live: String, connected: Boo
 
 @Composable
 private fun EditTools(a: EditActions) {
-    QuietButton("+ Media", a.import)
-    QuietButton("+ Overlay", a.importOverlay)
-    QuietButton("+ Text", a.addText)
-    QuietButton("+ Audio", a.importAudio)
-    QuietButton("Split", a.split, a.hasClip)
-    QuietButton("Duplicate", a.duplicate, a.hasClip)
-    QuietButton("Delete", a.delete, a.hasClip)
+    QuietButton("+ Media", a.import, hint = "Add video or pictures to the end of the main track")
+    QuietButton("+ Overlay", a.importOverlay, hint = "Add a layer over the video at the playhead")
+    QuietButton("+ Text", a.addText, hint = "Add text at the playhead")
+    QuietButton("+ Audio", a.importAudio, hint = "Add music or sound at the playhead")
+    QuietButton("Split", a.split, a.canSplit, hint = "Split at the playhead (Ctrl+B or S)")
+    QuietButton("Duplicate", a.duplicate, a.hasClip, hint = "Duplicate the selected clip (Ctrl+D)")
+    QuietButton("Delete", a.delete, a.hasClip, hint = "Delete the selected clip (Del; Shift+Del closes the gap)")
 }
 
 /**
@@ -426,11 +470,7 @@ private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (clip == null) {
-            SectionLabel("Inspector")
-            Text("Select a clip on the timeline to edit it.", color = Mist, fontSize = 13.sp)
-            Spacer(Modifier.height(8.dp))
-            SectionLabel("Project")
-            Text("${project.tracks.sumOf { it.clips.size }} clips · ${formatTime(project.durationUs)}", fontSize = 13.sp)
+            ProjectPanel(project, editor)
             return@Column
         }
         val kind = project.track(clip.trackId)?.kind
@@ -462,4 +502,92 @@ private fun SpeedAndVolume(clip: Clip, editor: com.editforge.core.model.Editor) 
     var vol by remember(clip.id) { mutableFloatStateOf(clip.volume.toFloat()) }
     Slider(vol, { vol = it }, valueRange = 0f..2f, onValueChangeFinished = { editor.setVolume(clip.id, vol.toDouble()) },
         colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember))
+}
+
+/** The clip a split or Q/W works on: the selected one if the playhead is on it, else the main track's. */
+private fun clipAtPlayhead(p: Project, selected: Clip?, t: Long): Clip? =
+    selected?.takeIf { t in it } ?: p.mainTrack?.clips?.firstOrNull { t in it }
+
+/** Every cut on the visible tracks (clip starts and ends), for Up/Down. */
+private fun cuts(p: Project): List<Long> =
+    (p.tracks.filter { !it.hidden }.flatMap { t -> t.clips.flatMap { listOf(it.startUs, it.endUs) } } + 0L).distinct().sorted()
+
+private fun frameIndex(us: Long, fps: Int): Long = Math.round(us * fps / 1_000_000.0)
+private fun frameTime(index: Long, fps: Int): Long = (index * 1_000_000.0 / fps).roundToLong()
+
+/** One keyboard shortcut (see [EditorKeys.HELP]). True when it did something. */
+private fun editorKey(
+    k: KeyPress, p: Project, editor: Editor, selected: Clip?, ph: Long, view: TimelineView,
+    setPlayhead: (Long) -> Unit, select: (String?) -> Unit, togglePlay: () -> Unit, play: () -> Unit, pause: () -> Unit,
+): Boolean {
+    val fps = p.canvas.fps.coerceAtLeast(1)
+    val at = clipAtPlayhead(p, selected, ph)
+    fun go(t: Long) = setPlayhead(t.coerceIn(0, p.durationUs))
+    when {
+        k.ctrl && k.key == Key.Z && !k.shift -> editor.undo()
+        k.ctrl && (k.key == Key.Y || (k.shift && k.key == Key.Z)) -> editor.redo()
+        (k.ctrl && k.key == Key.B) || (!k.ctrl && !k.alt && k.key == Key.S) -> {
+            val c = at ?: return false
+            editor.splitClip(c.id, ph)?.let(select)
+        }
+        k.ctrl && k.key == Key.D -> editor.duplicateClip((selected ?: return false).id)?.let(select)
+        k.key == Key.Delete || k.key == Key.Backspace -> {
+            val c = selected ?: return false
+            if (k.shift) editor.rippleDelete(c.id) else editor.deleteClip(c.id)
+            select(null)
+        }
+        !k.ctrl && (k.key == Key.Q || k.key == Key.W) -> editor.trimToPlayhead((at ?: return false).id, ph, before = k.key == Key.Q)
+        // Frame steps land exactly on the frame grid (adding 33 333 µs thirty times drifts).
+        k.key == Key.DirectionLeft -> go(if (k.shift) ph - 1_000_000 else frameTime(frameIndex(ph, fps) - 1, fps))
+        k.key == Key.DirectionRight -> go(if (k.shift) ph + 1_000_000 else frameTime(frameIndex(ph, fps) + 1, fps))
+        k.key == Key.DirectionUp -> go(cuts(p).lastOrNull { it < ph } ?: 0)
+        k.key == Key.DirectionDown -> go(cuts(p).firstOrNull { it > ph } ?: p.durationUs)
+        k.key == Key.MoveHome -> go(0)
+        k.key == Key.MoveEnd -> go(p.durationUs)
+        !k.ctrl && k.key == Key.K -> pause()
+        !k.ctrl && k.key == Key.L -> play()
+        k.ctrl && (k.key == Key.Equals || k.key == Key.Plus || k.key == Key.NumPadAdd) -> view.zoomAroundPlayhead(1.5f, ph)
+        k.ctrl && (k.key == Key.Minus || k.key == Key.NumPadSubtract) -> view.zoomAroundPlayhead(1 / 1.5f, ph)
+        k.shift && !k.ctrl && k.key == Key.Z -> view.fit(p.durationUs)
+        k.key == Key.Escape -> select(null)
+        else -> return false
+    }
+    return true
+}
+
+/** The inspector with nothing selected (CapCut's project Details): name, shape, frame rate, totals and the keyboard shortcuts. */
+@Composable
+private fun ProjectPanel(project: Project, editor: Editor) {
+    SectionLabel("Project")
+    var name by remember(project.id) { mutableStateOf(project.name) }
+    OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true,
+        modifier = Modifier.fillMaxWidth().onFocusChanged { f ->
+            EditorKeys.typing = f.isFocused
+            if (!f.isFocused && name.trim() != project.name) editor.rename(name)
+        })
+    Text("${project.canvas.width}×${project.canvas.height} · ${formatTime(project.durationUs)} · " +
+        "${project.tracks.sumOf { it.clips.size }} clips · ${project.media.size} files", color = Mist, fontSize = 12.sp)
+    Text("Shape", fontSize = 13.sp)
+    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        com.editforge.core.model.Aspect.PRESETS.forEach { r ->
+            FilterChip(r.matches(project.canvas.width, project.canvas.height), { editor.setAspect(r.w, r.h) }, label = { Text(r.label) },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop))
+        }
+    }
+    Text("Frame rate", fontSize = 13.sp)
+    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(24, 25, 30, 50, 60).forEach { f ->
+            FilterChip(project.canvas.fps == f, { editor.setCanvas(project.canvas.copy(fps = f)) }, label = { Text("$f") },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop))
+        }
+    }
+    Text("Select a clip on the timeline (or in the viewer) to edit it.", color = Mist, fontSize = 12.sp)
+    Spacer(Modifier.height(6.dp))
+    SectionLabel("Keyboard")
+    EditorKeys.HELP.forEach { (keys, what) ->
+        Row {
+            Text(keys, fontSize = 12.sp, color = EmberTop, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(112.dp))
+            Text(what, fontSize = 12.sp, color = Mist)
+        }
+    }
 }

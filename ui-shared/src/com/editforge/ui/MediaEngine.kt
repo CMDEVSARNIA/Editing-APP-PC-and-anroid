@@ -71,6 +71,9 @@ interface MediaEngine {
 
     /** The colour (0xRRGGBB) at (nx, ny) (0–1) of [media] at source time [sourceUs], for the chroma key picker. Blocking. */
     fun sampleColor(media: Media, sourceUs: Long, nx: Float, ny: Float): Int?
+
+    /** A small picture of [media] for the media bin (a frame near its start); null for sound or when it isn't here. */
+    suspend fun thumbnail(media: Media): androidx.compose.ui.graphics.ImageBitmap? = null
 }
 
 private val NoProblem: StateFlow<String?> = kotlinx.coroutines.flow.MutableStateFlow(null)

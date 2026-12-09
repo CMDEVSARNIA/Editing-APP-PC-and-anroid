@@ -5,6 +5,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.rightClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -102,7 +103,7 @@ class DesktopUiTest {
                 waitForIdle()
                 Thread.sleep(1500) // first frame decodes in the background
                 waitForIdle()
-                onNodeWithText("Cottage trip (from phone)").assertExists()
+                onAllNodesWithText("Cottage trip (from phone)")[0].assertExists()
                 onNodeWithText("Live with Pixel 9").assertExists()
                 shot("desktop-editor", onRoot().captureToImage().toAwtImage())
                 assertEquals(app.workspace.editor(id).snapshot(), phone.editor(id).snapshot())
@@ -523,6 +524,80 @@ class DesktopUiTest {
             // Undo takes it back one step at a time.
             e.undo(); waitForIdle()
             assertEquals(0.0, dx().rotation, 1e-9)
+        }
+        dir.deleteRecursively()
+    }
+
+    @Test fun timelineAndMediaBinWithMouseAndKeys() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui17").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Cuts", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            val main = e.snapshot().mainTrack!!.id
+            app.import(id, main, 0, video(dir, "Lake.mp4", "testsrc2", 4))
+            app.import(id, main, 4_000_000, video(dir, "Hills.mp4", "smptebars", 3))
+            app.importMedia(id, video(dir, "Extra.mp4", "rgbtestsrc", 2)) // in the bin only
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id) } }
+            waitForIdle()
+            val tl = onNodeWithTag("timeline")
+            val d = density.density
+            val pxPerS = 60f // the timeline's starting zoom, from the left edge
+            fun x(us: Long) = us / 1_000_000f * pxPerS
+            fun rowY(trackId: String) = (24 + e.snapshot().displayTracks.indexOfFirst { it.id == trackId } * 52 + 23) * d
+            fun key(k: androidx.compose.ui.input.key.Key, ctrl: Boolean = false, shift: Boolean = false) =
+                runOnIdle { shortcut(true, k, ctrl, shift) }.also { waitForIdle() }
+            fun mainClips() = e.snapshot().track(main)!!.clips.sortedBy { it.startUs }
+
+            // Click the ruler at 2.5 s: the playhead goes there. S splits the clip under it.
+            tl.performMouseInput { click(Offset(x(2_500_000), 10 * d)) }
+            waitForIdle()
+            assertTrue("S splits at the playhead", key(androidx.compose.ui.input.key.Key.S))
+            assertEquals(listOf(0L, 2_500_000L, 4_000_000L), mainClips().map { it.startUs })
+            // 15 frames on with the arrow key (3.0 s), then Q cuts what's before the playhead and closes the gap.
+            repeat(15) { key(androidx.compose.ui.input.key.Key.DirectionRight) }
+            assertTrue(key(androidx.compose.ui.input.key.Key.Q))
+            assertEquals(listOf(0L, 2_500_000L, 3_500_000L), mainClips().map { it.startUs })
+            assertEquals(1_000_000L, mainClips()[1].durationUs)
+            // Down jumps to the next cut.
+            key(androidx.compose.ui.input.key.Key.DirectionDown)
+            // Drag the end of Hills (3.5 s + 3 s) left by one second: trimmed.
+            val hills = mainClips()[2]
+            tl.performMouseInput { moveTo(Offset(x(hills.endUs) - 3, rowY(main))); press(); repeat(6) { moveBy(Offset(-pxPerS / 6, 0f)) }; release() }
+            waitForIdle()
+            assertEquals(2_000_000.0, e.snapshot().clip(hills.id)!!.durationUs.toDouble(), 40_000.0)
+            // Right-click a clip: its menu duplicates it.
+            tl.performMouseInput { rightClick(Offset(x(1_000_000), rowY(main))) }
+            waitForIdle()
+            onNodeWithText("Duplicate").performClick()
+            waitForIdle()
+            assertEquals(4, mainClips().size)
+            // Undo, then drag Extra from the bin onto the text track at about 1 s: it becomes a new layer there.
+            key(androidx.compose.ui.input.key.Key.Z, ctrl = true)
+            assertEquals(3, mainClips().size)
+            val tile = onNodeWithTag("bin-Extra.mp4").fetchSemanticsNode().boundsInRoot
+            val tlBox = tl.fetchSemanticsNode().boundsInRoot
+            val text = e.snapshot().tracks.first { it.kind == TrackKind.TEXT }.id
+            val target = Offset(tlBox.left + x(1_000_000), tlBox.top + rowY(text))
+            // Coordinates relative to the timeline (a tooltip popup is a second root).
+            tl.performMouseInput {
+                val o = tlBox.topLeft
+                val from = Offset(tile.center.x, tile.top + 20) - o
+                moveTo(from); press()
+                val steps = 20
+                repeat(steps) { k -> moveTo(from + (target - o - from) * ((k + 1f) / steps)) }
+            }
+            waitForIdle()
+            shot("desktop-bin-drag", screen())
+            tl.performMouseInput { release() }
+            waitForIdle()
+            val extra = e.snapshot().tracks.filter { it.kind == TrackKind.OVERLAY }.flatMap { it.clips }.single { it.name == "Extra" }
+            assertEquals(1_000_000.0, extra.startUs.toDouble(), 100_000.0)
+            // Ctrl+= zooms in, Shift+Z fits the whole project.
+            assertTrue(key(androidx.compose.ui.input.key.Key.Equals, ctrl = true))
+            assertTrue(key(androidx.compose.ui.input.key.Key.Z, shift = true))
+            key(androidx.compose.ui.input.key.Key.Escape)
+            shot("desktop-editor-bin", screen())
         }
         dir.deleteRecursively()
     }

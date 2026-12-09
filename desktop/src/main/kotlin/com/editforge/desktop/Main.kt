@@ -10,6 +10,10 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.text.style.TextAlign
 import com.editforge.desktop.media.FfmpegInstaller
 import com.editforge.ui.EditorKeys
@@ -80,14 +84,18 @@ fun main() {
     }
 }
 
-/** Space plays and pauses, unless a text field is being typed in. */
-fun shortcut(e: KeyEvent): Boolean = shortcut(e.type == KeyEventType.KeyDown, e.key)
+/** Editing shortcuts (Space plays and pauses, Ctrl+B splits, ...), unless a text field is being typed in. */
+fun shortcut(e: KeyEvent): Boolean =
+    shortcut(e.type == KeyEventType.KeyDown, e.key, e.isCtrlPressed || e.isMetaPressed, e.isShiftPressed, e.isAltPressed)
 
-internal fun shortcut(down: Boolean, key: Key): Boolean {
-    if (!down || key != Key.Spacebar || EditorKeys.typing) return false
-    val toggle = EditorKeys.togglePlay ?: return false
-    toggle()
-    return true
+internal fun shortcut(down: Boolean, key: Key, ctrl: Boolean = false, shift: Boolean = false, alt: Boolean = false): Boolean {
+    if (!down || EditorKeys.typing) return false
+    if (key == Key.Spacebar && !ctrl && !alt) {
+        val toggle = EditorKeys.togglePlay ?: return false
+        toggle()
+        return true
+    }
+    return EditorKeys.handle?.invoke(com.editforge.ui.KeyPress(key, ctrl, shift, alt)) ?: false
 }
 
 private val textFonts = HashMap<com.editforge.core.model.TextFont, FontFamily>()
@@ -109,7 +117,8 @@ fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String
             onImport = { track, at -> pickFiles().fold(at) { t, f -> t + app.import(id, track, t, f) } },
             onPickImage = { done -> pickFiles().firstOrNull()?.let { done(app.importMedia(id, it).first) } },
             fontFor = ::textFont,
-            engine = engine, initialClip = initialClip, initialTab = initialTab, noEngine = { FfmpegNotice(app) })
+            engine = engine, initialClip = initialClip, initialTab = initialTab, noEngine = { FfmpegNotice(app) },
+            onImportMedia = { pickFiles().forEach { app.importMedia(id, it) } })
     }
 }
 
