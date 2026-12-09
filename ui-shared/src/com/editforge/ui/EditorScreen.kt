@@ -1,5 +1,9 @@
 package com.editforge.ui
 
+import com.editforge.core.model.Transition
+import com.editforge.core.model.TransitionKind
+import com.editforge.core.model.Transitions
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.key.Key
 import kotlin.math.roundToLong
 
@@ -119,6 +123,17 @@ fun EditorScreen(
     var inspectorTab by remember { mutableStateOf(initialTab) }
     val clip = selected?.let { project.clip(it) }
     LaunchedEffect(clip == null) { if (clip == null) selected = null }
+    // A selected cut (named by the clip before it) while it's still a cut between two touching clips.
+    var selectedCutId by remember { mutableStateOf<String?>(null) }
+    val cutClip = selectedCutId?.let { project.clip(it) }?.takeIf { engine?.transitions == true && Transitions.next(project, it) != null }
+    val selectCut: (String?) -> Unit = { selectedCutId = it; if (it != null) selected = null }
+    // A transition onto the selected cut, else the cut nearest the playhead (on the selected clip's track or the main one).
+    val addTransition: (TransitionKind) -> Unit = { kind ->
+        (cutClip ?: nearestCut(project, clip, playheadNow()))?.let { a ->
+            editor.setTransition(a.id, Transition(kind, a.transition?.durationUs ?: Transition.DEFAULT_US))
+            selectCut(a.id)
+        }
+    }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val effects = remember { EffectsState(scope) }
     LaunchedEffect(selected) { effects.reset(); effects.message = null }
@@ -129,7 +144,7 @@ fun EditorScreen(
             LayerHandles(effects, project, clip, playhead, engine, editor, onSelect = { selected = it })
         EffectsOverlay(effects, project, clip, playhead, engine, editor)
     }
-    val inspector = @Composable { mod: Modifier ->
+    val inspector = @Composable { mod: Modifier -> if (cutClip != null) TransitionInspector(project, cutClip, editor, mod) else {
         val tabs = clip?.let { inspectorTabs(project, it) }.orEmpty()
         // The tab stays put when another clip is selected, as in CapCut, if that clip has it.
         val current = inspectorTab?.takeIf { it in tabs } ?: tabs.firstOrNull()
@@ -147,7 +162,7 @@ fun EditorScreen(
                 InspectorTab.ANIMATION -> AnimationSection(c, editor)
             }
         }
-    }
+    } }
 
     val live = if (peers.isEmpty()) "Only on this device" else "Live with " + peers.joinToString { it.name }
     val actions = EditActions(
@@ -198,7 +213,8 @@ fun EditorScreen(
     )
     // Keyboard (the desktop window forwards keys here): always the current project, playhead and selection.
     val keys: (KeyPress) -> Boolean = { k -> editorKey(k, project, editor, clip, playheadNow(), view,
-        setPlayhead = { t -> setPlayhead(t); view.reveal(t) }, select = { selected = it }, togglePlay = togglePlay,
+        setPlayhead = { t -> setPlayhead(t); view.reveal(t) }, select = { selected = it; selectedCutId = null }, togglePlay = togglePlay,
+        cut = cutClip, addTransition = if (engine?.transitions == true) { { addTransition(TransitionKind.DISSOLVE) } } else null,
         play = { if (!playing) engine?.play(project, playheadNow()) }, pause = { engine?.pause() }) }
     SideEffect { EditorKeys.handle = keys }
     DisposableEffect(Unit) { onDispose { EditorKeys.handle = null } }
@@ -230,10 +246,11 @@ fun EditorScreen(
         selected = id
     }
     val timeline = @Composable { mod: Modifier ->
-        Timeline(project, playheadNow, setPlayhead, selected, { selected = it },
+        Timeline(project, playheadNow, setPlayhead, selected, { selected = it; selectedCutId = null },
             { id, start, track -> editor.dropClip(id, start, track) }, view, mod, trackActions, onScrub = { scrubbing.value = it },
             onTrim = { id, start, inUs, dur -> editor.trimClip(id, start, inUs, dur) }, menu = clipMenu,
-            tracksOverflow = { tracksScroll.maxValue > 0 }, strips = strips, waves = waves)
+            tracksOverflow = { tracksScroll.maxValue > 0 }, strips = strips, waves = waves,
+            selectedCut = cutClip?.id, onSelectCut = if (engine?.transitions == true) selectCut else null)
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {
@@ -247,7 +264,8 @@ fun EditorScreen(
                 Row(Modifier.weight(1f).fillMaxWidth()) {
                     if (showBin) MediaBin(project, engine, view, onImportMedia, onAdd = { m -> placeMedia(m, null, playheadNow(), false) },
                         onDrop = { m, root -> view.dropAt(project, root, playheadNow(), m.durationUs)?.let { (track, at) -> placeMedia(m, track, at, true) } },
-                        onHide = { showBin = false }, modifier = Modifier.width(250.dp).fillMaxHeight())
+                        onHide = { showBin = false }, modifier = Modifier.width(250.dp).fillMaxHeight(),
+                        onTransition = if (engine?.transitions == true) addTransition else null)
                     else MediaBinTab({ showBin = true })
                     Preview(project, playheadNow, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay, noEngine)
                     inspector(Modifier.width(300.dp).fillMaxHeight())
@@ -276,7 +294,7 @@ fun EditorScreen(
                 }
                 Box(Modifier.fillMaxWidth().background(Color(0xFF0C0E12)).padding(vertical = 8.dp).heightIn(max = 210.dp)
                     .verticalScroll(tracksScroll)) { timeline(Modifier.padding(start = 6.dp)) }
-                if (clip != null) inspector(Modifier.fillMaxWidth().height(220.dp))
+                if (clip != null || cutClip != null) inspector(Modifier.fillMaxWidth().height(220.dp))
                 Row(Modifier.fillMaxWidth().background(NightLow).horizontalScroll(rememberScrollState()).padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) { EditTools(actions) }
             }
@@ -514,6 +532,54 @@ private fun SpeedAndVolume(clip: Clip, editor: com.editforge.core.model.Editor) 
         colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember))
 }
 
+/** The clip before the cut nearest [t] on the selected clip's picture track, else the main track. */
+private fun nearestCut(p: Project, selected: Clip?, t: Long): Clip? {
+    val track = selected?.let { p.track(it.trackId) }?.takeIf { it.visual } ?: p.mainTrack ?: return null
+    return track.clips.mapNotNull { a -> Transitions.next(p, a)?.let { b -> a to kotlin.math.abs(b.startUs - t) } }.minByOrNull { it.second }?.first
+}
+
+/** The inspector for a selected cut: which transition, how long, remove it or put it on every cut. */
+@Composable
+private fun TransitionInspector(project: Project, a: Clip, editor: Editor, modifier: Modifier) {
+    val b = Transitions.next(project, a) ?: return
+    val t = a.transition
+    Column(
+        modifier.background(NightLow).border(BorderStroke(1.dp, Color(0xFF232832))).verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SectionLabel("Transition")
+        Text("${a.name} → ${b.name} at ${formatTime(b.startUs, true)}", color = Mist, fontSize = 12.sp)
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(t == null, { editor.setTransition(a.id, null) }, label = { Text("None") },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop))
+            TransitionKind.entries.forEach { k ->
+                FilterChip(t?.kind == k, { editor.setTransition(a.id, Transition(k, t?.durationUs ?: Transition.DEFAULT_US)) },
+                    label = { Text(k.label) }, modifier = Modifier.testTag("cut-${k.name}"),
+                    leadingIcon = { TransitionPicture(k, Modifier.size(width = 22.dp, height = 13.dp).clip(RoundedCornerShape(2.dp))) },
+                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop))
+            }
+        }
+        if (t == null) {
+            Text("Pick one to blend these clips. It sits across the cut, half on each clip, so nothing moves.", color = Mist, fontSize = 12.sp)
+            return@Column
+        }
+        Text(t.kind.hint, color = Mist, fontSize = 12.sp)
+        // It can't be longer than either clip; a longer setting is kept and shortened when it plays.
+        val most = minOf(Transition.MAX_US, a.durationUs, b.durationUs).coerceAtLeast(Transition.MIN_US + 1)
+        var secs by remember(a.id, t.durationUs) { mutableFloatStateOf(t.durationUs.coerceAtMost(most) / 1_000_000f) }
+        Text("Duration %.1f s".format(secs), fontSize = 13.sp)
+        Slider(secs, { secs = it }, valueRange = Transition.MIN_US / 1_000_000f..most / 1_000_000f,
+            onValueChangeFinished = { editor.setTransition(a.id, t.copy(durationUs = (secs * 1_000_000).toLong())) },
+            colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember), modifier = Modifier.testTag("cut-duration"))
+        if (t.kind != TransitionKind.BLACK && (a.mediaId != null || b.mediaId != null))
+            Text("Where a clip has no more footage past the cut, its first or last frame is held for the overlap.", color = Mist, fontSize = 11.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QuietButton("Apply to all", { editor.setTransitionForTrack(a.trackId, t) }, hint = "Put this transition on every cut of this track")
+            QuietButton("Remove", { editor.setTransition(a.id, null) }, hint = "Back to a plain cut (Del)")
+        }
+    }
+}
+
 /** The clip a split or Q/W works on: the selected one if the playhead is on it, else the main track's. */
 private fun clipAtPlayhead(p: Project, selected: Clip?, t: Long): Clip? =
     selected?.takeIf { t in it } ?: p.mainTrack?.clips?.firstOrNull { t in it }
@@ -529,6 +595,7 @@ private fun frameTime(index: Long, fps: Int): Long = (index * 1_000_000.0 / fps)
 private fun editorKey(
     k: KeyPress, p: Project, editor: Editor, selected: Clip?, ph: Long, view: TimelineView,
     setPlayhead: (Long) -> Unit, select: (String?) -> Unit, togglePlay: () -> Unit, play: () -> Unit, pause: () -> Unit,
+    cut: Clip? = null, addTransition: (() -> Unit)? = null,
 ): Boolean {
     val fps = p.canvas.fps.coerceAtLeast(1)
     val at = clipAtPlayhead(p, selected, ph)
@@ -541,6 +608,8 @@ private fun editorKey(
             editor.splitClip(c.id, ph)?.let(select)
         }
         k.ctrl && k.key == Key.D -> editor.duplicateClip((selected ?: return false).id)?.let(select)
+        k.ctrl && k.key == Key.T -> (addTransition ?: return false)()
+        (k.key == Key.Delete || k.key == Key.Backspace) && cut != null -> editor.setTransition(cut.id, null)
         k.key == Key.Delete || k.key == Key.Backspace -> {
             val c = selected ?: return false
             if (k.shift) editor.rippleDelete(c.id) else editor.deleteClip(c.id)

@@ -23,6 +23,7 @@ object EditorKeys {
         "← →" to "One frame back / forward (Shift: one second)", "↑ ↓" to "Previous / next cut", "Home / End" to "Start / end",
         "Ctrl+B or S" to "Split at the playhead", "Q / W" to "Cut before / after the playhead and close the gap",
         "Del" to "Delete", "Shift+Del" to "Ripple delete (close the gap)", "Ctrl+D" to "Duplicate",
+        "Ctrl+T" to "Transition on the nearest cut",
         "Ctrl+Z / Ctrl+Y" to "Undo / redo", "Ctrl + wheel, Ctrl+= / Ctrl+-" to "Zoom the timeline", "Shift+Z" to "Fit the project",
         "Esc" to "Deselect",
     )

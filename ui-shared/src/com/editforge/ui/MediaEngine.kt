@@ -66,6 +66,9 @@ interface MediaEngine {
     /** True if this engine draws text clips itself (Windows: burned in by FFmpeg). */
     val drawsText: Boolean
 
+    /** True if preview and export play transitions between clips; without it the editor offers none. */
+    val transitions: Boolean get() = false
+
     /** Decodes small grayscale frames for camera tracking. */
     val frames: FrameSource
 

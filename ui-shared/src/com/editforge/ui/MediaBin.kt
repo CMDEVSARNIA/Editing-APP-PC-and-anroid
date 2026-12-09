@@ -47,6 +47,9 @@ import androidx.compose.ui.unit.sp
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
 import com.editforge.core.model.Project
+import com.editforge.core.model.TransitionKind
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 /**
  * The media bin (CapCut's Media tab, on the left): everything imported into the project. Drag a
@@ -63,17 +66,26 @@ fun MediaBin(
     onDrop: (Media, androidx.compose.ui.geometry.Offset) -> Unit,
     onHide: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Puts a transition on the selected cut (or the one nearest the playhead). Null: no Transitions tab. */
+    onTransition: ((TransitionKind) -> Unit)? = null,
 ) {
     val used = remember(project) { project.tracks.flatMap { t -> t.clips.mapNotNull { it.mediaId } }.toSet() }
+    var tab by remember { mutableStateOf(0) }
     Column(modifier.background(NightLow).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionLabel("Media")
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (onTransition == null) SectionLabel("Media")
+            else listOf("Media", "Transitions").forEachIndexed { i, label ->
+                Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = if (tab == i) Snow else Mist,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(if (tab == i) NightCard else Color.Transparent)
+                        .clickable { tab = i }.padding(horizontal = 8.dp, vertical = 4.dp).testTag("bin-tab-$label"))
+            }
             Grow()
             Hint("Hide the media panel") {
                 Text("‹", color = Mist, fontSize = 18.sp, modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onHide)
                     .padding(horizontal = 8.dp))
             }
         }
+        if (tab == 1 && onTransition != null) { TransitionList(onTransition); return@Column }
         if (onImport != null) QuietButton("Import", onImport, modifier = Modifier.fillMaxWidth(),
             hint = "Add video, pictures or music to the project (not the timeline yet)")
         if (project.media.isEmpty()) {
@@ -142,5 +154,42 @@ private fun MediaTile(
             }
         }
         Text(m.name, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = if (used) Snow else Mist)
+    }
+}
+
+/** The Transitions tab: each kind with a small picture of what it does. A click puts it on a cut. */
+@Composable
+private fun TransitionList(onPick: (TransitionKind) -> Unit) {
+    Text("Click one to put it on the selected cut, or on the cut nearest the playhead (Ctrl+T adds a dissolve). " +
+        "Click a cut's marker on the timeline to change it.", color = Mist, fontSize = 12.sp)
+    TransitionKind.entries.forEach { k ->
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(NightCard).clickable { onPick(k) }
+                .padding(8.dp).testTag("trans-${k.name}"),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TransitionPicture(k, Modifier.width(72.dp).aspectRatio(16f / 9).clip(RoundedCornerShape(5.dp)))
+            Column(Modifier.weight(1f)) {
+                Text(k.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(k.hint, fontSize = 11.sp, color = Mist, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** A still of a transition halfway through: orange going to teal. */
+@Composable
+internal fun TransitionPicture(k: TransitionKind, modifier: Modifier) {
+    androidx.compose.foundation.Canvas(modifier) {
+        val a = Ember; val b = Teal
+        when (k) {
+            TransitionKind.DISSOLVE -> drawRect(androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(a, a, b, b)))
+            TransitionKind.BLACK -> drawRect(androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(a, Color.Black, Color.Black, b)))
+            TransitionKind.SLIDE -> {
+                drawRect(a, size = size.copy(width = size.width * 0.45f))
+                drawRect(b, topLeft = androidx.compose.ui.geometry.Offset(size.width * 0.45f, 0f), size = size.copy(width = size.width * 0.55f))
+                drawLine(Snow, androidx.compose.ui.geometry.Offset(size.width * 0.45f, 0f), androidx.compose.ui.geometry.Offset(size.width * 0.45f, size.height), 2f)
+            }
+        }
     }
 }

@@ -1,5 +1,7 @@
 package com.editforge.desktop
 
+import com.editforge.core.model.Transition
+import com.editforge.core.model.TransitionKind
 import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.geometry.Offset
@@ -526,6 +528,57 @@ class DesktopUiTest {
             assertEquals(0.0, dx().rotation, 1e-9)
         }
         dir.deleteRecursively()
+    }
+
+    @Test fun transitionsOnCutsWithKeysMarkersAndTheBin() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui18").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Blend", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            val main = e.snapshot().mainTrack!!.id
+            app.import(id, main, 0, video(dir, "Lake.mp4", "testsrc2", 4))
+            app.import(id, main, 4_000_000, video(dir, "Hills.mp4", "smptebars", 3))
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id) } }
+            waitForIdle()
+            val tl = onNodeWithTag("timeline")
+            val d = density.density
+            fun x(us: Long) = us / 1_000_000f * 60f
+            val rowY = (24 + e.snapshot().displayTracks.indexOfFirst { it.id == main } * 52 + 23) * d
+            fun key(k: androidx.compose.ui.input.key.Key, ctrl: Boolean = false) = runOnIdle { shortcut(true, k, ctrl) }.also { waitForIdle() }
+            fun lake() = e.snapshot().track(main)!!.clips.minBy { it.startUs }
+
+            // Ctrl+T: a dissolve on the cut nearest the playhead (the only one, at 4 s), and its panel opens.
+            assertTrue(key(androidx.compose.ui.input.key.Key.T, ctrl = true))
+            assertEquals(Transition(TransitionKind.DISSOLVE, Transition.DEFAULT_US), lake().transition)
+            onNodeWithText("Lake → Hills", substring = true).assertExists()
+            // Another kind from the panel.
+            onNodeWithTag("cut-BLACK").performClick(); waitForIdle()
+            assertEquals(TransitionKind.BLACK, lake().transition?.kind)
+            // Esc deselects; a click on the cut's marker selects it again.
+            key(androidx.compose.ui.input.key.Key.Escape)
+            onNodeWithText("Lake → Hills", substring = true).assertDoesNotExist()
+            tl.performMouseInput { click(Offset(x(4_000_000), rowY)) }
+            waitForIdle()
+            onNodeWithText("Lake → Hills", substring = true).assertExists()
+            // The Transitions tab of the left panel puts a slide on it.
+            onNodeWithTag("bin-tab-Transitions").performClick(); waitForIdle()
+            onNodeWithTag("trans-SLIDE").performClick(); waitForIdle()
+            assertEquals(TransitionKind.SLIDE, lake().transition?.kind)
+            // Del with the cut selected: back to a plain cut. Undo brings the slide back.
+            key(androidx.compose.ui.input.key.Key.Delete)
+            assertEquals(null, lake().transition)
+            key(androidx.compose.ui.input.key.Key.Z, ctrl = true)
+            assertEquals(TransitionKind.SLIDE, lake().transition?.kind)
+            // A long dissolve, seen in the viewer halfway through.
+            e.setTransition(lake().id, Transition(TransitionKind.DISSOLVE, 1_500_000))
+            tl.performMouseInput { click(Offset(x(4_000_000) + 20, 10 * d)) }
+            tl.performMouseInput { click(Offset(x(4_000_000), rowY)) }
+            waitForIdle()
+            waitUntil(timeoutMillis = 20_000) { app.engine!!.problem.value == null && runCatching { onNodeWithText("Duration 1.5 s").assertExists() }.isSuccess }
+            Thread.sleep(2_500); waitForIdle()
+            shot("desktop-transition", screen())
+        }
     }
 
     @Test fun timelineAndMediaBinWithMouseAndKeys() = runDesktopComposeUiTest(1440, 900) {

@@ -7,6 +7,10 @@ import com.editforge.core.geometry.Homography
 import com.editforge.core.geometry.Pt
 import com.editforge.core.geometry.UNIT_SQUARE
 import com.editforge.core.model.Clip
+import com.editforge.core.model.ClipSpan
+import com.editforge.core.model.TransitionEdge
+import com.editforge.core.model.TransitionKind
+import com.editforge.core.model.Transitions
 import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.CropRect
 import com.editforge.core.model.EffectKind
@@ -64,37 +68,101 @@ class RenderGraph(
     private var inputCount = 0
     private val filters = mutableListOf<String>()
 
+    /** Clips as they play with their transitions (see [ClipSpan]). */
+    private val spans = Transitions.spans(project)
+    private fun span(c: Clip) = spans[c.id] ?: ClipSpan.plain(c)
+
     /** Media the range needs but this device doesn't have (yet). */
     val missing: List<Media> = ((RenderPlan.visualLayers(project) + RenderPlan.audioLayers(project))
         .filter { overlaps(it.clip) }.mapNotNull { it.media } + RenderPlan.backgroundMedia(project))
         .filter { fileOf(it) == null }.distinctBy { it.id }
 
-    private fun overlaps(c: Clip) = c.endUs > fromUs && c.startUs < toUs
+    private fun overlaps(c: Clip) = span(c).let { it.endUs > fromUs && it.startUs < toUs }
     private fun s(us: Long) = Ffmpeg.secs(us)
     private fun f(v: Double) = String.format(Locale.US, "%.6f", v)
 
-    private data class Input(val index: Int, val clip: Clip, val media: Media, val file: File, val offUs: Long, val lenUs: Long)
+    private data class Input(val index: Int, val clip: Clip, val media: Media, val file: File, val offUs: Long, val lenUs: Long,
+                             val headPadUs: Long = 0, val tailPadUs: Long = 0, val skipUs: Long = 0)
 
-    /** The input arguments reading [clip]'s part of this range from [file]. */
-    private fun inputArgs(clip: Clip, media: Media, file: File): List<String> {
-        val segStart = maxOf(clip.startUs, fromUs)
-        val len = minOf(clip.endUs, toUs) - segStart
-        val th = if (threads > 0) listOf("-threads", "$threads") else emptyList()
-        return if (media.kind == MediaKind.IMAGE) th + listOf("-loop", "1", "-framerate", fps.toString(), "-t", s(len), "-i", file.path)
-        else th + (if (keyframesOnly) listOf("-skip_frame", "nokey", "-noaccurate_seek") else emptyList()) +
-            listOf("-ss", s(RenderPlan.sourceTimeUs(clip, segStart)), "-t", s((len * clip.speed).toLong()), "-i", file.path)
+
+    /**
+     * A clip's part of this range: where it goes ([offUs], [lenUs]), where its source starts and how
+     * much real footage to read, and how long its first / last frame is held around that.
+     */
+    private data class Seg(val offUs: Long, val lenUs: Long, val srcUs: Long, val realUs: Long, val headPadUs: Long, val tailPadUs: Long,
+                           val skipUs: Long = 0)
+
+    private fun seg(sp: ClipSpan): Seg {
+        val segStart = maxOf(sp.startUs, fromUs); val segEnd = minOf(sp.endUs, toUs)
+        val len = segEnd - segStart
+        val rs = sp.startUs + sp.headHoldUs; val re = maxOf(rs, sp.endUs - sp.tailHoldUs)
+        if (segStart >= re && re > rs) {
+            // All of it is after the footage ends: seeking there reads nothing, so read the footage's last
+            // moments, hold its last frame and drop what was read ([Seg.skipUs]).
+            val lead = minOf(250_000L, re - rs)
+            return Seg(segStart - fromUs, len, sp.sourceUs(re - lead), lead, 0, len, skipUs = lead)
+        }
+        val a = segStart.coerceIn(rs, re); val b = segEnd.coerceIn(rs, re)
+        val real = maxOf(b - a, minOf(1_000_000L / fps, len)) // at least a frame of footage
+        val head = (a - segStart).coerceIn(0, len)
+        return Seg(segStart - fromUs, len, sp.sourceUs(a), real, head, (len - head - real).coerceAtLeast(0))
     }
 
-    private fun addInput(clip: Clip, media: Media, file: File): Input {
-        val segStart = maxOf(clip.startUs, fromUs)
-        inputs += inputArgs(clip, media, file)
-        return Input(inputCount++, clip, media, file, segStart - fromUs, minOf(clip.endUs, toUs) - segStart)
+    /** The input arguments reading a clip's part of this range from [file]. */
+    private fun inputArgs(sp: ClipSpan, media: Media, file: File): List<String> {
+        val g = seg(sp)
+        val th = if (threads > 0) listOf("-threads", "$threads") else emptyList()
+        return if (media.kind == MediaKind.IMAGE) th + listOf("-loop", "1", "-framerate", fps.toString(), "-t", s(g.lenUs), "-i", file.path)
+        else th + (if (keyframesOnly) listOf("-skip_frame", "nokey", "-noaccurate_seek") else emptyList()) +
+            listOf("-ss", s(g.srcUs), "-t", s((g.realUs * sp.clip.speed).toLong()), "-i", file.path)
+    }
+
+    /** Holds the first / last frame where a transition runs past the footage (source time, before retiming). */
+    private fun holds(sp: ClipSpan, media: Media): String {
+        if (media.kind == MediaKind.IMAGE) return ""
+        val g = seg(sp)
+        if (g.headPadUs <= 0 && g.tailPadUs <= 0) return ""
+        val k = sp.clip.speed
+        return "tpad=start_mode=clone:start_duration=${s((g.headPadUs * k).toLong())}:stop_mode=clone:stop_duration=${s((g.tailPadUs * k).toLong())}," +
+            (if (g.skipUs > 0) "trim=start=${s((g.skipUs * k).toLong())}," else "")
+    }
+
+    private fun addInput(sp: ClipSpan, media: Media, file: File): Input {
+        val g = seg(sp)
+        inputs += inputArgs(sp, media, file)
+        return Input(inputCount++, sp.clip, media, file, g.offUs, g.lenUs, g.headPadUs, g.tailPadUs, g.skipUs)
+    }
+
+    /** 0 → 1 across a transition, as an FFmpeg expression of t (seconds into this render). */
+    private fun progress(e: TransitionEdge) =
+        "clip((t-${f((e.fromUs - fromUs) / 1_000_000.0)})/${f(e.durationUs / 1_000_000.0)},0,1)"
+
+    /**
+     * Fades the picture in (alpha) across [e]. fade only takes a start ≥ 0, so the timestamps are
+     * moved to start at the transition for it and back again: a frame in the middle of a dissolve
+     * gets the right mix even when the render starts there.
+     */
+    private fun fadeIn(e: TransitionEdge): String {
+        val k = f((fromUs - e.fromUs) / 1_000_000.0)
+        return "format=yuva420p,setpts=PTS+($k)/TB,fade=t=in:st=0:d=${f(e.durationUs / 1_000_000.0)}:alpha=1,setpts=PTS-($k)/TB,"
+    }
+
+    /** Dip to black: black over everything so far, fading in (out = false) or away (out = true) across [e]. */
+    private fun dip(e: TransitionEdge, under: String, i: Int, away: Boolean): String {
+        val skip = maxOf(0L, fromUs - e.fromUs)
+        if (skip >= e.durationUs || e.fromUs >= toUs) return under
+        val d = f(e.durationUs / 1_000_000.0)
+        filters += "color=c=black:s=${width}x$height:r=$fps:d=$d,format=yuva420p,fade=t=${if (away) "out" else "in"}:st=0:d=$d:alpha=1," +
+            "trim=start=${f(skip / 1_000_000.0)},setpts=PTS-STARTPTS+${f(maxOf(0L, e.fromUs - fromUs) / 1_000_000.0)}/TB[dk$i${if (away) "a" else "b"}]"
+        val out = "dd$i${if (away) "a" else "b"}"
+        filters += "[$under][dk$i${if (away) "a" else "b"}]overlay=0:0:eof_action=pass[$out]"
+        return out
     }
 
     /** ffmpeg arguments for the inputs and filter graph; outputs are labelled [vout] and [aout]. */
     fun build(video: Boolean = true, audio: Boolean = true): List<String> {
         val byClip = HashMap<String, Input>()
-        fun inputFor(clip: Clip, media: Media, file: File) = byClip.getOrPut(clip.id) { addInput(clip, media, file) }
+        fun inputFor(clip: Clip, media: Media, file: File) = byClip.getOrPut(clip.id) { addInput(span(clip), media, file) }
 
         if (video) {
             filters += "color=c=$base:s=${width}x$height:r=$fps:d=${s(durationUs)}[base]"
@@ -103,25 +171,37 @@ class RenderGraph(
                 val media = layer.media ?: return@forEachIndexed
                 val file = fileOf(media) ?: return@forEachIndexed
                 val inp = inputFor(layer.clip, media, file)
+                val sp = span(layer.clip)
                 val off = inp.offUs / 1_000_000.0
                 val speed = if (media.kind == MediaKind.IMAGE) 1.0 else layer.clip.speed
-                val srcStart = RenderPlan.sourceTimeUs(layer.clip, inp.offUs + fromUs)
+                val srcStart = sp.sourceUs(inp.offUs + fromUs)
+                // Transitions: the incoming clip fades in (dissolve) or slides in over the outgoing one, which slides out.
+                val enter = sp.enter; val exit = sp.exit
+                val fade = if (enter?.kind == TransitionKind.DISSOLVE || (enter?.kind == TransitionKind.SLIDE && layer.clip.camera != null)) fadeIn(enter) else ""
+                val shift = buildString {
+                    if (enter?.kind == TransitionKind.SLIDE) append("+W*(1-${progress(enter)})")
+                    if (exit?.kind == TransitionKind.SLIDE) append("-W*${progress(exit)}")
+                }
                 val cam = layer.clip.camera?.takeIf { media.kind == MediaKind.VIDEO && media.width > 0 && media.height > 0 }
                 val end = (inp.offUs + inp.lenUs) / 1_000_000.0
                 val retime = "setpts=(PTS-STARTPTS)/${f(speed)}+${f(off)}/TB,"
                 val rect = if (layer.clip.placed) LayerGeometry.baseRect(project, layer.clip, width, height) ?: return@forEachIndexed else null
                 // Canvas fill behind a main-track clip (colour, the clip blurred, or a picture).
                 var src = "[${inp.index}:v]"
-                background(project.backgroundOf(layer.clip), i, inp, retime)?.let { bg ->
+                val hold = holds(sp, media)
+                if (hold.isNotEmpty()) { filters += "$src${hold.dropLast(1)}[h$i]"; src = "[h$i]" }
+                background(project.backgroundOf(layer.clip), i, inp, retime, src)?.let { bg ->
                     if (bg.second) src = "[src$i]"
-                    filters += "[$last][bg$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[b$i]"
+                    var bgl = "bg$i"
+                    if (fade.isNotEmpty()) { filters += "[$bgl]${fade.dropLast(1)}[bgf$i]"; bgl = "bgf$i" }
+                    filters += "[$last][$bgl]overlay=x='0$shift':y=0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[b$i]"
                     last = "b$i"
                 }
                 if (rect != null) {
                     // The layer is decoded again by its own ffmpeg (see LayerFeed); this copy isn't needed.
                     if (src != "[${inp.index}:v]") filters += "${src}nullsink"
-                    placed(inputArgs(layer.clip, media, file), "[0:v]" + chroma(layer.clip), layer.clip, rect, inp.offUs, inp.lenUs, retime, "v$i")
-                    filters += "[$last][v$i]overlay=0:0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
+                    placed(inputArgs(sp, media, file), "[0:v]" + holds(sp, media) + chroma(layer.clip), layer.clip, rect, inp.offUs, inp.lenUs, retime, "v$i", fade)
+                    filters += "[$last][v$i]overlay=x='0$shift':y=0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
                 } else {
                     // Chroma key and camera work in source time (t = 0 at the segment's first source frame), before retiming.
                     // The look runs on the frame at its final size (the canvas for camera clips, the fitted size otherwise).
@@ -133,10 +213,12 @@ class RenderGraph(
                             cam != null -> ""
                             fit != null -> "scale=${fit.first}:${fit.second}," + look(layer.clip, fit.first, fit.second)
                             else -> "scale=$width:$height:force_original_aspect_ratio=decrease,"
-                        } + "setsar=1[v$i]"
-                    filters += "[$last][v$i]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
+                        } + fade + "setsar=1[v$i]"
+                    filters += "[$last][v$i]overlay=x='(W-w)/2$shift':y=(H-h)/2:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
                 }
                 last = "o$i"
+                if (exit?.kind == TransitionKind.BLACK) last = dip(exit, last, i, away = false)
+                if (enter?.kind == TransitionKind.BLACK) last = dip(enter, last, i, away = true)
             }
             RenderPlan.textClips(project).filter { overlaps(it) }.forEachIndexed { i, clip ->
                 val text = clip.text.orEmpty()
@@ -175,9 +257,14 @@ class RenderGraph(
                 val file = fileOf(media) ?: return@forEachIndexed
                 if (!hasAudio(file)) return@forEachIndexed
                 val inp = inputFor(layer.clip, media, file)
-                val delayMs = inp.offUs / 1000
+                if (inp.skipUs > 0) return@forEachIndexed // only a held picture here: no sound
+                val sp = span(layer.clip)
+                val delayMs = (inp.offUs + inp.headPadUs) / 1000
+                // Transitions cross-fade the sound over the same window as the picture.
+                val ramps = listOfNotNull(sp.enter?.let { progress(it) }, sp.exit?.let { "(1-${progress(it)})" })
+                    .joinToString("") { ",volume='$it':eval=frame" }
                 filters += "[${inp.index}:a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo," +
-                    atempo(layer.clip.speed) + "volume=${f(layer.clip.volume)},adelay=$delayMs|$delayMs[a$i]"
+                    atempo(layer.clip.speed) + "volume=${f(layer.clip.volume)},adelay=$delayMs|$delayMs$ramps[a$i]"
                 labels += "[a$i]"
             }
             filters += if (labels.isEmpty()) "anullsrc=r=48000:cl=stereo,atrim=0:${s(durationUs)}[aout]"
@@ -207,7 +294,8 @@ class RenderGraph(
      * [LayerGeometry.corners] (see [LayerFeed]), and this graph reads the result as an input.
      * [offUs]/[lenUs] are the layer's place in this render.
      */
-    private fun placed(feedInputs: List<String>, head: String, clip: Clip, rect: List<Pt>, offUs: Long, lenUs: Long, retime: String, label: String) {
+    private fun placed(feedInputs: List<String>, head: String, clip: Clip, rect: List<Pt>, offUs: Long, lenUs: Long, retime: String, label: String,
+                       fade: String = "") {
         val cw = evenAtLeast2(hypot(rect[1].x - rect[0].x, rect[1].y - rect[0].y))
         val ch = evenAtLeast2(hypot(rect[3].x - rect[0].x, rect[3].y - rect[0].y))
         val keys = (0..(lenUs / LAYER_STEP_US).toInt() + 1).map { minOf(it * LAYER_STEP_US, lenUs) }.distinct()
@@ -240,7 +328,7 @@ class RenderGraph(
             Homography.fromQuads(UNIT_SQUARE, c) * toUnit
         })
         inputs += listOf("-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "${width}x$height", "-framerate", "$fps", "-i", url)
-        filters += "[${inputCount++}:v]setpts=PTS-STARTPTS+${f(offUs / 1_000_000.0)}/TB,setsar=1[$label]"
+        filters += "[${inputCount++}:v]setpts=PTS-STARTPTS+${f(offUs / 1_000_000.0)}/TB,$fade" + "setsar=1[$label]"
     }
 
     /**
@@ -249,7 +337,7 @@ class RenderGraph(
      * must read [src$i]. Blur: cover the canvas at quarter size, Gaussian blur, scale up; the Android
      * renderer does the same steps, so the two look alike.
      */
-    private fun background(bg: Background, i: Int, inp: Input, retime: String): Pair<String, Boolean>? {
+    private fun background(bg: Background, i: Int, inp: Input, retime: String, src: String = "[${inp.index}:v]"): Pair<String, Boolean>? {
         val qw = evenAtLeast2(width / 4.0); val qh = evenAtLeast2(height / 4.0)
         fun cover(w: Int, h: Int) = "scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h"
         when (bg.kind) {
@@ -257,7 +345,7 @@ class RenderGraph(
             BackgroundKind.COLOR -> filters += "color=c=" + String.format(Locale.US, "0x%06X", bg.color and 0xFFFFFF) +
                 ":s=${width}x$height:r=$fps:d=${s(durationUs)}[bg$i]"
             BackgroundKind.BLUR -> {
-                filters += "[${inp.index}:v]split=2[src$i][bs$i]"
+                filters += "${src}split=2[src$i][bs$i]"
                 // The fill takes the clip's colour grade too (not its effects), so it matches the picture.
                 val grade = inp.clip.look.takeIf { it.hasColor }?.let { ",lut3d=file=${cubeFile(it)}:interp=trilinear" } ?: ""
                 filters += "[bs$i]" + retime + cover(qw, qh) + grade + ",gblur=sigma=${f(bg.sigma)},scale=$width:$height,setsar=1[bg$i]"

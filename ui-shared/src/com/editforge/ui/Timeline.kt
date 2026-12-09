@@ -6,6 +6,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Stable
+import com.editforge.core.model.Transitions
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -68,6 +69,7 @@ private const val TRACK_DP = 46
 private const val GAP_DP = 6
 private const val HEADER_DP = 78
 private const val ADD_ROW_DP = 34
+private const val CUT_DP = 16
 
 /** What the track headers can do. */
 class TrackActions(
@@ -186,6 +188,9 @@ fun Timeline(
     /** Pictures along video clips and loudness along audio clips, by media id (filled in as they're made). */
     strips: Map<String, Filmstrip> = emptyMap(),
     waves: Map<String, Waveform> = emptyMap(),
+    /** The selected cut between two clips, named by the clip before it; a click on a cut's marker selects it. */
+    selectedCut: String? = null,
+    onSelectCut: ((String) -> Unit)? = null,
 ) {
     // Room for every label on screen (ruler, clips, track names): a small cache re-lays them out every frame.
     val measurer = rememberTextMeasurer(cacheSize = 256)
@@ -202,6 +207,7 @@ fun Timeline(
     val sel by rememberUpdatedState(selectedClipId)
     val trim by rememberUpdatedState(onTrim)
     val overflow by rememberUpdatedState(tracksOverflow)
+    val cutSelect by rememberUpdatedState(onSelectCut)
     val heightDp = RULER_DP + (project.tracks.size.coerceAtLeast(1)) * (TRACK_DP + GAP_DP) + 8 +
         (if (trackActions != null) ADD_ROW_DP else 0)
 
@@ -238,6 +244,11 @@ fun Timeline(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val ph0 = phNow()
+                    // A cut's marker (the middle of the joint between two clips) selects the cut, not a clip.
+                    if (cutSelect != null && !currentEvent.buttons.isSecondaryPressed) cutAt(p, view, ph0, down.position, density)?.let { a ->
+                        cutSelect?.invoke(a.id); down.consume()
+                        return@awaitEachGesture
+                    }
                     val hit = hitTest(p, view, ph0, down.position, density)
                     if (currentEvent.buttons.isSecondaryPressed) {
                         if (hit != null && menu != null) { onSelect(hit.id); menuAt = down.position to hit.id }
@@ -408,6 +419,29 @@ fun Timeline(
                         TextStyle(color = Ink.copy(alpha = 0.7f), fontSize = 10.sp))
                 }
             }
+            // Cuts between touching clips on picture tracks: a marker to click, and the transition's span when there is one.
+            if (track.visual && onSelectCut != null) track.clips.forEach { a ->
+                val b = Transitions.next(shown, a) ?: return@forEach
+                val cx = x(b.startUs)
+                if (cx < -40 * d || cx > w + 40 * d) return@forEach
+                val mid = top + h / 2
+                val on = a.id == selectedCut
+                a.transition?.let { t ->
+                    val half = minOf(t.durationUs, a.durationUs, b.durationUs) / 2
+                    val l = x(b.startUs - half); val r = x(b.startUs + half)
+                    drawRoundRect(Snow.copy(alpha = if (on) 0.4f else 0.22f), Offset(l, top + 3 * d), Size(r - l, h - 6 * d), CornerRadius(4 * d))
+                    if (on) drawRoundRect(Snow, Offset(l, top + 3 * d), Size(r - l, h - 6 * d), CornerRadius(4 * d), style = Stroke(2 * d))
+                }
+                val m = CUT_DP * d / 2
+                drawRoundRect(if (on) Snow else if (a.transition != null) EmberTop else Night.copy(alpha = 0.85f),
+                    Offset(cx - m, mid - m), Size(2 * m, 2 * m), CornerRadius(4 * d))
+                drawRoundRect(Snow.copy(alpha = 0.8f), Offset(cx - m, mid - m), Size(2 * m, 2 * m), CornerRadius(4 * d), style = Stroke(1 * d))
+                // A bow tie: two triangles meeting at the cut.
+                val k = m * 0.55f
+                val ink = if (on || a.transition != null) Night else Snow
+                drawPath(Path().apply { moveTo(cx - k, mid - k); lineTo(cx, mid); lineTo(cx - k, mid + k); close()
+                    moveTo(cx + k, mid - k); lineTo(cx, mid); lineTo(cx + k, mid + k); close() }, ink)
+            }
             // Track name chip, pinned to the left edge (when there are no headers).
             if (trackActions == null) drawRoundRect(Night.copy(alpha = 0.85f), Offset(4 * d, top + h - 18 * d), Size(64 * d, 15 * d), CornerRadius(4 * d))
             if (trackActions == null) drawText(measurer, track.name + if (track.muted) " (muted)" else "", Offset(8 * d, top + h - 18 * d),
@@ -536,6 +570,21 @@ private fun trimNum(v: Double) = if (v % 1.0 == 0.0) v.toInt().toString() else "
 
 private fun trackAt(p: Project, y: Float, density: Float) =
     p.displayTracks.getOrNull(((y / density - RULER_DP) / (TRACK_DP + GAP_DP)).toInt().takeIf { y / density >= RULER_DP } ?: -1)
+
+/** The clip before the cut whose marker (or transition span, around its middle) is at [pos]. */
+private fun cutAt(p: Project, view: TimelineView, playheadUs: Long, pos: Offset, density: Float): Clip? {
+    val track = trackAt(p, pos.y, density)?.takeIf { it.visual } ?: return null
+    val i = p.displayTracks.indexOf(track)
+    val mid = (RULER_DP + i * (TRACK_DP + GAP_DP) + TRACK_DP / 2f) * density
+    if (kotlin.math.abs(pos.y - mid) > CUT_DP * density / 2 + 2 * density) return null
+    return track.clips.firstOrNull { a ->
+        val b = Transitions.next(p, a) ?: return@firstOrNull false
+        val cx = view.x(b.startUs, playheadUs)
+        val reach = maxOf(CUT_DP * density / 2 + 2 * density,
+            a.transition?.let { t -> view.pxPerSecond * (minOf(t.durationUs, a.durationUs, b.durationUs) / 2) / 1_000_000f } ?: 0f)
+        kotlin.math.abs(pos.x - cx) <= reach
+    }
+}
 
 private fun hitTest(p: Project, view: TimelineView, playheadUs: Long, pos: Offset, density: Float): Clip? {
     val track = trackAt(p, pos.y, density) ?: return null

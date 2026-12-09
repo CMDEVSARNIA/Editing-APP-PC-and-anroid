@@ -103,6 +103,7 @@ class Editor internal constructor(
                 style = TextStyle.decode(f.str("style")) ?: TextStyle.DEFAULT,
                 animations = Animations.decode(f.str("anim")),
                 look = Look.decode(f.str("look")) ?: Look.NONE,
+                transition = Transition.decode(f.str("trans")),
             )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
@@ -299,6 +300,8 @@ class Editor internal constructor(
             putKeyframes(id, kf.shifted(-leftDur))
         }
         put("clip:$clipId", "dur", leftDur)
+        // The transition at the clip's end now follows the right half.
+        clip.transition?.let { put(k, "trans", it.encode()); put("clip:$clipId", "trans", null as String?) }
         id
     }
 
@@ -489,6 +492,17 @@ class Editor internal constructor(
             put("clip:${it.id}", "start", it.startUs - removed)
         }
         true
+    }
+
+    /** Sets (or with null removes) the transition on the cut after [clipId]. */
+    fun setTransition(clipId: String, t: Transition?) = edit(if (t == null) "Remove transition" else "Transition") {
+        put("clip:$clipId", "trans", t?.encode())
+    }
+
+    /** Puts [t] on every cut of the clip's track (CapCut's "Apply to all"). */
+    fun setTransitionForTrack(trackId: String, t: Transition?) = edit(if (t == null) "Remove transitions" else "Transition on all cuts") {
+        val p = snapshot()
+        p.track(trackId)?.clips?.forEach { c -> if (Transitions.next(p, c) != null) put("clip:${c.id}", "trans", t?.encode()) }
     }
 
     private val projectKey get() = "project:${doc.projectId}"

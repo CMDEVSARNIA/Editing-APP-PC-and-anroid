@@ -13,7 +13,7 @@ Kotlin toolchain.
 > camera tracking, and After Effects–style surface tracking with layers pinned to it. Live phone↔PC sync, real video preview, H.264 export and media
 > transfer between devices work. Windows is tested end to end against real FFmpeg; the **Android
 > preview and export compile but have not yet run on a real phone** (see [Not yet](#not-yet-be-aware)).
-> Effects, transitions, captions and AI are later phases. See [Roadmap](#roadmap).
+> Captions and AI are later phases. See [Roadmap](#roadmap).
 
 ![Brand sheet](design/brand-sheet.png)
 
@@ -25,6 +25,7 @@ Kotlin toolchain.
 | ![Three video layers, two text and two audio tracks, and the ratio menu](design/screens/desktop-tracks.png) | <img src="design/screens/phone-background.png" width="300"> |
 | ![A keyframed layer: diamonds on the clip, keyframe controls](design/screens/desktop-keyframes.png) | |
 | ![Dragging a file from the media bin onto the timeline: a ghost shows where it lands](design/screens/desktop-bin-drag.png) | |
+| ![A 1.5 s dissolve between two clips, seen halfway through, with the Transitions panel](design/screens/desktop-transition.png) | |
 
 Screenshots are rendered by the real app code in `desktop/src/test` (the phone shot is the shared
 UI at phone size, the same composables the APK runs).
@@ -57,6 +58,14 @@ UI at phone size, the same composables the APK runs).
 - **Clips show what's in them (Windows):** video and picture clips show a filmstrip of their frames
   (with the trim taken into account), and sound clips a waveform that follows their volume. They're
   made once per file in the background, so a clip may be plain for a moment after import.
+- **Transitions (Windows):** Dissolve, Dip to black and Slide on the cut between two touching clips
+  on a picture track. Every such cut has a small marker on the timeline: click it to open the
+  Transition panel (kind, duration 0.1–3 s, Remove, Apply to all cuts on the track). The left panel's
+  **Transitions** tab, or **Ctrl+T** (a dissolve), puts one on the selected cut or the cut nearest the
+  playhead; **Del** on a selected cut removes it. A transition sits across the cut, half on each clip,
+  so nothing on the timeline moves. Where a clip has no footage past the cut, its first or last frame
+  is held for the overlap. The sound cross-fades over the same time. Splitting a clip keeps its
+  transition on the right-hand piece. Preview, scrubbing and export all show it (same FFmpeg graph).
 - **Timeline on the phone:** CapCut's mobile timeline with the playhead fixed in the middle; tap to
   select, drag a selected clip to move it, drag its ends to trim.
 - **Media bin (Windows):** the left panel holds everything imported into the project, with a
@@ -176,7 +185,9 @@ UI at phone size, the same composables the APK runs).
 - **Android is paused.** New work goes to Windows first. The phone app still builds and its tests
   still run (it shares the editor screens with Windows). The viewer handles show on the phone too,
   but while dragging only the outline moves (no live cut-out there), and the layer jumps to its new
-  place when the frame updates. No new phone features until Windows is in good shape.
+  place when the frame updates. No new phone features until Windows is in good shape. **The phone
+  plays plain cuts:** transitions made on Windows sync to it but aren't drawn or exported there yet,
+  and the phone doesn't offer them.
 - **The Windows viewer is still one FFmpeg run per frame** (about 45 ms to start plus decoding from
   the last keyframe, so 130–270 ms per still). Dragging and sliders are live because they move a
   cut-out, but scrubbing is still limited by this. A decoder that stays open is the next big speed-up.
@@ -273,7 +284,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. Next: transitions, export resolution choice, LUT import, effect track, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide). Next: more transition kinds, export resolution choice, LUT import, effect track, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |
