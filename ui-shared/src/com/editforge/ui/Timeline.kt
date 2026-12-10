@@ -392,6 +392,19 @@ fun Timeline(
                         px += 2 * d
                     }
                 }
+                // Sound fades: a shaded wedge at each end, the slope showing the volume.
+                if (clip.fadeInUs > 0 || clip.fadeOutUs > 0) clipRect(left + inset, top + inset, right - inset, top + h - inset) {
+                    val fi = clip.fadeInUs / 1_000_000f * zoom; val fo = clip.fadeOutUs / 1_000_000f * zoom
+                    val y0 = top + inset; val y1 = top + h - inset
+                    if (fi > 0) {
+                        drawPath(Path().apply { moveTo(left, y0); lineTo(left + fi, y0); lineTo(left, y1); close() }, Night.copy(alpha = 0.45f))
+                        drawLine(Snow.copy(alpha = 0.8f), Offset(left, y1), Offset(left + fi, y0), strokeWidth = 1.2f * d)
+                    }
+                    if (fo > 0) {
+                        drawPath(Path().apply { moveTo(right, y0); lineTo(right - fo, y0); lineTo(right, y1); close() }, Night.copy(alpha = 0.45f))
+                        drawLine(Snow.copy(alpha = 0.8f), Offset(right - fo, y0), Offset(right, y1), strokeWidth = 1.2f * d)
+                    }
+                }
                 if (selected) {
                     drawRoundRect(Snow, Offset(left + inset, top + inset), Size(cw, h - 2 * inset), r, style = Stroke(2.5f * d))
                     // Trim handles.

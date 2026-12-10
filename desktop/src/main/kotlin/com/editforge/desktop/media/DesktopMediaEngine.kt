@@ -18,6 +18,7 @@ import com.editforge.core.tracking.FrameSource
 import com.editforge.core.tracking.GrayFrame
 import com.editforge.ui.averageRgb
 import com.editforge.ui.ExportState
+import com.editforge.ui.ExportSettings
 import com.editforge.ui.MediaEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -308,7 +309,12 @@ class DesktopMediaEngine(
         }
     }
 
-    override fun startExport(project: Project) {
+    override fun startExport(project: Project) = startExport(project, ExportSettings())
+
+    override val exportOptions = true
+
+    override fun startExport(project0: Project, settings: ExportSettings) {
+        val project = project0.copy(canvas = project0.canvas.copy(fps = settings.frameRate(project0)))
         if (_export.value?.running == true) return
         val missing = missing(project)
         if (missing.isNotEmpty()) {
@@ -317,22 +323,27 @@ class DesktopMediaEngine(
         }
         exportDir.mkdirs()
         val safe = project.name.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifEmpty { "EditForge" }
-        var out = File(exportDir, "$safe.mp4")
+        val ext = if (settings.audioOnly) "m4a" else "mp4"
+        var out = File(exportDir, "$safe.$ext")
         var n = 2
-        while (out.exists()) out = File(exportDir, "$safe ($n).mp4").also { n++ }
+        while (out.exists()) out = File(exportDir, "$safe ($n).$ext").also { n++ }
         val target = out
         _export.value = ExportState(0f, "Starting…")
         scope.launch {
             val job = Files.createTempDirectory(work.toPath(), "export").toFile()
             for (f in com.editforge.core.model.TextFont.entries) File(work, f.file).copyTo(File(job, f.file), overwrite = true)
             val feeds = LayerFeeds(ff, job)
-            val g = graph(project, 0, project.durationUs, project.canvas.width / 2 * 2, project.canvas.height / 2 * 2, job, feeds)
-            val enc = ff.h264Encoder
-            val args = g.build() + listOf("-map", "[vout]", "-map", "[aout]",
-                "-c:v", enc, "-b:v", if (project.canvas.height * project.canvas.width > 2_100_000) "24M" else "12M",
-                "-pix_fmt", "yuv420p", "-r", project.canvas.fps.toString(),
-                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", Ffmpeg.secs(g.durationUs),
-                "-progress", "pipe:1", "-y", target.path)
+            val (w, h) = settings.size(project)
+            val g = graph(project, 0, project.durationUs, w, h, job, feeds)
+            val enc = if (settings.audioOnly) "AAC" else ff.h264Encoder
+            val audio = listOf("-c:a", "aac", "-b:a", "${ExportSettings.AUDIO_BITRATE / 1000}k")
+            val args = if (settings.audioOnly) g.build(video = false) + listOf("-map", "[aout]") + audio +
+                listOf("-movflags", "+faststart", "-t", Ffmpeg.secs(g.durationUs), "-progress", "pipe:1", "-y", target.path)
+            else g.build() + listOf("-map", "[vout]", "-map", "[aout]",
+                "-c:v", enc, "-b:v", settings.videoBitrate(project).toString(), "-maxrate", (settings.videoBitrate(project) * 3 / 2).toString(),
+                "-bufsize", (settings.videoBitrate(project) * 2).toString(),
+                "-pix_fmt", "yuv420p", "-r", project.canvas.fps.toString()) + audio +
+                listOf("-movflags", "+faststart", "-t", Ffmpeg.secs(g.durationUs), "-progress", "pipe:1", "-y", target.path)
             val log = File(job, "ffmpeg.log")
             val p = ff.start(args, job, log)
             exportProcess = p

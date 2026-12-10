@@ -261,7 +261,11 @@ class RenderGraph(
                 val sp = span(layer.clip)
                 val delayMs = (inp.offUs + inp.headPadUs) / 1000
                 // Transitions cross-fade the sound over the same window as the picture.
-                val ramps = listOfNotNull(sp.enter?.let { progress(it) }, sp.exit?.let { "(1-${progress(it)})" })
+                val c = layer.clip
+                val ramps = listOfNotNull(sp.enter?.let { progress(it) }, sp.exit?.let { "(1-${progress(it)})" },
+                    // The clip's own fade in / out.
+                    c.fadeInUs.takeIf { it > 0 }?.let { "clip((t-${f((c.startUs - fromUs) / 1e6)})/${f(it / 1e6)},0,1)" },
+                    c.fadeOutUs.takeIf { it > 0 }?.let { "clip((${f((c.endUs - fromUs) / 1e6)}-t)/${f(it / 1e6)},0,1)" })
                     .joinToString("") { ",volume='$it':eval=frame" }
                 filters += "[${inp.index}:a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo," +
                     atempo(layer.clip.speed) + "volume=${f(layer.clip.volume)},adelay=$delayMs|$delayMs$ramps[a$i]"

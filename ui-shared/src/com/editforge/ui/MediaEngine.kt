@@ -16,6 +16,44 @@ data class ExportState(
     val running: Boolean = true,
 )
 
+/** How good an export looks against how big it is: video bits per pixel per frame. */
+enum class ExportQuality(val label: String, val hint: String, val bitsPerPixel: Double) {
+    SMALL("Smaller file", "For sharing in chats and email", 0.08),
+    RECOMMENDED("Recommended", "Looks right on phones, TVs and social media", 0.2),
+    BEST("Best", "Big file, for archiving or editing further", 0.4),
+}
+
+/**
+ * What an export makes. [shortSide] is the "1080p" number (the canvas's shorter side; null keeps the
+ * project's), [fps] null keeps the project's, [audioOnly] makes an .m4a of the mix instead of a video.
+ */
+data class ExportSettings(
+    val shortSide: Int? = null,
+    val fps: Int? = null,
+    val quality: ExportQuality = ExportQuality.RECOMMENDED,
+    val audioOnly: Boolean = false,
+) {
+    /** The video's width and height (even, the canvas's shape). */
+    fun size(p: Project): Pair<Int, Int> {
+        val w = p.canvas.width; val h = p.canvas.height
+        val s = (shortSide ?: minOf(w, h)).toDouble() / minOf(w, h)
+        return (Math.round(w * s / 2) * 2).toInt() to (Math.round(h * s / 2) * 2).toInt()
+    }
+    fun frameRate(p: Project) = fps ?: p.canvas.fps
+    /** Video bits per second. */
+    fun videoBitrate(p: Project): Long = size(p).let { (w, h) -> (w.toDouble() * h * frameRate(p) * quality.bitsPerPixel).toLong() }
+    /** Roughly how big the file will be. */
+    fun estimateBytes(p: Project): Long =
+        ((if (audioOnly) 0 else videoBitrate(p)) + AUDIO_BITRATE) * p.durationUs / 8_000_000
+
+    companion object {
+        const val AUDIO_BITRATE = 192_000L
+        /** The "p" sizes offered, as most editors do. */
+        val SIZES = listOf(480, 720, 1080, 1440, 2160)
+        fun sizeLabel(s: Int) = when (s) { 1440 -> "2K"; 2160 -> "4K"; else -> "${s}p" }
+    }
+}
+
 /**
  * What each platform provides to the shared editor: real preview frames, playback and export.
  * Windows renders with FFmpeg; Android with Media3.
@@ -35,6 +73,10 @@ interface MediaEngine {
     fun pause()
 
     fun startExport(project: Project)
+
+    /** True if [startExport] with [ExportSettings] honours them (else the editor exports straight away). */
+    val exportOptions: Boolean get() = false
+    fun startExport(project: Project, settings: ExportSettings) = startExport(project)
     fun cancelExport()
     fun dismissExport()
     /** Open the exported file's folder (or share it on Android). */

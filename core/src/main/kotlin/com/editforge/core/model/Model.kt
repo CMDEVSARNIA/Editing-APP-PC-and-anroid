@@ -145,6 +145,9 @@ data class Clip(
     val look: Look = Look.NONE,
     /** Transition into the clip that follows on the same track (when they touch); null: a plain cut. */
     val transition: Transition? = null,
+    /** Sound fading up from silence at the start / down to silence at the end (timeline time). */
+    val fadeInUs: Long = 0,
+    val fadeOutUs: Long = 0,
 ) {
     /** Whether the layer is drawn through [LayerGeometry] (moved, attached, animated, see-through) rather than simply fitted. */
     val placed: Boolean get() = camera == null &&

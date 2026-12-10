@@ -92,6 +92,8 @@ fun EditorScreen(
     noEngine: (@Composable () -> Unit)? = null,
     /** Pick files and add them to the project's media bin only. Null: no Import button in the bin. */
     onImportMedia: (() -> Unit)? = null,
+    /** Freeze frame: makes a still of the clip at the playhead and holds it there. Returns the still's clip id. */
+    onFreezeFrame: ((clipId: String, atUs: Long) -> String?)? = null,
 ) {
     val revision by workspace.revision.collectAsState()
     val peers by hub.peers.collectAsState()
@@ -164,6 +166,8 @@ fun EditorScreen(
         }
     } }
 
+    var exportOpen by remember { mutableStateOf(false) }
+    var exportSettings by remember { mutableStateOf(ExportSettings()) }
     val live = if (peers.isEmpty()) "Only on this device" else "Live with " + peers.joinToString { it.name }
     val actions = EditActions(
         canUndo = editor.canUndo, canRedo = editor.canRedo,
@@ -193,7 +197,9 @@ fun EditorScreen(
         setAspect = { w, h -> editor.setAspect(w, h) },
         hasClip = clip != null,
         canSplit = clipAtPlayhead(project, clip, playheadState.longValue) != null,
-        export = engine?.let { e -> { e.startExport(project) } },
+        export = engine?.let { e -> { if (e.exportOptions) exportOpen = true else e.startExport(project) } },
+        freeze = onFreezeFrame?.let { f -> { freezable(project, clip, playheadNow())?.let { c -> f(c.id, playheadNow())?.let { selected = it } } } },
+        canFreeze = freezable(project, clip, playheadState.longValue) != null,
         togglePlay = engine?.let { togglePlay },
         playing = playing,
     )
@@ -301,6 +307,9 @@ fun EditorScreen(
         }
         val ex = exportState
         if (ex != null && engine != null) ExportSheet(ex, engine, Modifier.align(Alignment.Center))
+        else if (exportOpen && engine != null) ExportDialog(project, exportSettings, { exportSettings = it },
+            onExport = { exportOpen = false; engine.startExport(project, exportSettings) }, onCancel = { exportOpen = false },
+            modifier = Modifier.align(Alignment.Center))
     }
 }
 
@@ -367,6 +376,7 @@ private class EditActions(
     val addText: () -> Unit, val import: () -> Unit, val importOverlay: () -> Unit, val importAudio: () -> Unit,
     val setAspect: (Int, Int) -> Unit, val hasClip: Boolean, val canSplit: Boolean = hasClip,
     val export: (() -> Unit)?, val togglePlay: (() -> Unit)?, val playing: Boolean,
+    val freeze: (() -> Unit)? = null, val canFreeze: Boolean = false,
 )
 
 @Composable
@@ -402,6 +412,7 @@ private fun EditTools(a: EditActions) {
     QuietButton("+ Audio", a.importAudio, hint = "Add music or sound at the playhead")
     QuietButton("Split", a.split, a.canSplit, hint = "Split at the playhead (Ctrl+B or S)")
     QuietButton("Duplicate", a.duplicate, a.hasClip, hint = "Duplicate the selected clip (Ctrl+D)")
+    a.freeze?.let { QuietButton("Freeze", it, a.canFreeze, hint = "Freeze frame: hold this frame for 3 seconds, the rest moves right") }
     QuietButton("Delete", a.delete, a.hasClip, hint = "Delete the selected clip (Del; Shift+Del closes the gap)")
 }
 
@@ -511,14 +522,15 @@ private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.
                 modifier = Modifier.fillMaxWidth().onFocusChanged { EditorKeys.typing = it.isFocused })
             extra(clip)
         } else {
-            if (basics) SpeedAndVolume(clip, editor)
+            if (basics) SpeedAndVolume(clip, editor, hasSound = kind == TrackKind.AUDIO ||
+                project.mediaOf(clip)?.kind == com.editforge.core.model.MediaKind.VIDEO)
             extra(clip)
         }
     }
 }
 
 @Composable
-private fun SpeedAndVolume(clip: Clip, editor: com.editforge.core.model.Editor) {
+private fun SpeedAndVolume(clip: Clip, editor: com.editforge.core.model.Editor, hasSound: Boolean = true) {
     Text("Speed", fontSize = 13.sp)
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf(0.5, 1.0, 2.0, 3.0).forEach { s ->
@@ -530,6 +542,73 @@ private fun SpeedAndVolume(clip: Clip, editor: com.editforge.core.model.Editor) 
     var vol by remember(clip.id) { mutableFloatStateOf(clip.volume.toFloat()) }
     Slider(vol, { vol = it }, valueRange = 0f..2f, onValueChangeFinished = { editor.setVolume(clip.id, vol.toDouble()) },
         colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember))
+    if (!hasSound) return
+    // Sound fades, each up to half the clip (and 10 s).
+    val most = (minOf(clip.durationUs / 2, 10_000_000L) / 1_000_000f).coerceAtLeast(0.1f)
+    var fin by remember(clip.id, clip.fadeInUs) { mutableFloatStateOf(clip.fadeInUs / 1_000_000f) }
+    var fout by remember(clip.id, clip.fadeOutUs) { mutableFloatStateOf(clip.fadeOutUs / 1_000_000f) }
+    fun commit() = editor.setAudioFades(clip.id, (fin * 1_000_000).toLong(), (fout * 1_000_000).toLong())
+    Text("Fade in %.1f s".format(fin), fontSize = 13.sp)
+    Slider(fin.coerceAtMost(most), { fin = it }, valueRange = 0f..most, onValueChangeFinished = ::commit,
+        colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember), modifier = Modifier.testTag("fade-in"))
+    Text("Fade out %.1f s".format(fout), fontSize = 13.sp)
+    Slider(fout.coerceAtMost(most), { fout = it }, valueRange = 0f..most, onValueChangeFinished = ::commit,
+        colors = SliderDefaults.colors(thumbColor = Ember, activeTrackColor = Ember), modifier = Modifier.testTag("fade-out"))
+}
+
+/** The clip a freeze frame is made from: a video clip at the playhead (the selected one first). */
+private fun freezable(p: Project, selected: Clip?, t: Long): Clip? {
+    val c = selected?.takeIf { t >= it.startUs && t <= it.endUs } ?: p.displayTracks.filter { it.visual && !it.hidden }
+        .firstNotNullOfOrNull { tr -> tr.clips.firstOrNull { t in it } }
+    return c?.takeIf { p.mediaOf(it)?.kind == com.editforge.core.model.MediaKind.VIDEO }
+}
+
+/** Export choices (Windows): video or sound only, size, frame rate and quality, with the file size to expect. */
+@Composable
+private fun ExportDialog(project: Project, s: ExportSettings, onChange: (ExportSettings) -> Unit, onExport: () -> Unit, onCancel: () -> Unit,
+                         modifier: Modifier) {
+    @Composable fun chip(on: Boolean, label: String, tag: String, click: () -> Unit) =
+        FilterChip(on, click, label = { Text(label) }, modifier = Modifier.testTag(tag),
+            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Color(0xFF2A1C14), selectedLabelColor = EmberTop))
+    Column(
+        modifier.width(440.dp).clip(RoundedCornerShape(16.dp)).background(NightRaised).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Export", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            chip(!s.audioOnly, "Video (MP4)", "export-video") { onChange(s.copy(audioOnly = false)) }
+            chip(s.audioOnly, "Sound only (M4A)", "export-audio") { onChange(s.copy(audioOnly = true)) }
+        }
+        if (!s.audioOnly) {
+            val native = minOf(project.canvas.width, project.canvas.height)
+            Text("Resolution", fontSize = 13.sp)
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                (ExportSettings.SIZES + native).distinct().sorted().forEach { z ->
+                    chip((s.shortSide ?: native) == z, ExportSettings.sizeLabel(z), "export-size-$z") { onChange(s.copy(shortSide = z)) }
+                }
+            }
+            Text("Frame rate", fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                (listOf(24, 25, 30, 50, 60) + project.canvas.fps).distinct().sorted().forEach { f ->
+                    chip(s.frameRate(project) == f, "$f", "export-fps-$f") { onChange(s.copy(fps = f)) }
+                }
+            }
+            Text("Quality", fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ExportQuality.entries.forEach { q -> chip(s.quality == q, q.label, "export-q-${q.name}") { onChange(s.copy(quality = q)) } }
+            }
+            Text(s.quality.hint, color = Mist, fontSize = 12.sp)
+        }
+        val mb = s.estimateBytes(project) / 1_000_000.0
+        val (w, h) = s.size(project)
+        Text((if (s.audioOnly) "Sound" else "${w}×$h · ${s.frameRate(project)} fps") + " · ${formatTime(project.durationUs)} · about " +
+            (if (mb < 10) "%.1f MB".format(mb) else "%.0f MB".format(mb)), color = Snow, fontSize = 13.sp, modifier = Modifier.testTag("export-estimate"))
+        Text("Saved in Videos\\EditForge.", color = Mist, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            EmberButton("Export", onExport, modifier = Modifier.testTag("export-go"))
+            QuietButton("Cancel", onCancel)
+        }
+    }
 }
 
 /** The clip before the cut nearest [t] on the selected clip's picture track, else the main track. */

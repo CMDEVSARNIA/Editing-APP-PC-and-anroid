@@ -104,6 +104,8 @@ class Editor internal constructor(
                 animations = Animations.decode(f.str("anim")),
                 look = Look.decode(f.str("look")) ?: Look.NONE,
                 transition = Transition.decode(f.str("trans")),
+                fadeInUs = (f.long("afi") ?: 0).coerceAtLeast(0),
+                fadeOutUs = (f.long("afo") ?: 0).coerceAtLeast(0),
             )
         }.groupBy { it.trackId }
         val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
@@ -283,9 +285,11 @@ class Editor internal constructor(
     }
 
     /** Splits the clip at [atUs] (timeline time). Returns the id of the new right-hand clip, or null if [atUs] is not inside it. */
-    fun splitClip(clipId: String, atUs: Long): String? = edit("Split") {
-        val clip = snapshot().clip(clipId) ?: return@edit null
-        if (atUs <= clip.startUs || atUs >= clip.endUs) return@edit null
+    fun splitClip(clipId: String, atUs: Long): String? = edit("Split") { split(clipId, atUs) }
+
+    private fun Tx.split(clipId: String, atUs: Long): String? {
+        val clip = snapshot().clip(clipId) ?: return null
+        if (atUs <= clip.startUs || atUs >= clip.endUs) return null
         val leftDur = atUs - clip.startUs
         val id = newId()
         val k = "clip:$id"
@@ -302,6 +306,36 @@ class Editor internal constructor(
         put("clip:$clipId", "dur", leftDur)
         // The transition at the clip's end now follows the right half.
         clip.transition?.let { put(k, "trans", it.encode()); put("clip:$clipId", "trans", null as String?) }
+        // So does the sound's fade out; the fade in stays on the left.
+        if (clip.fadeOutUs > 0) { put(k, "afo", clip.fadeOutUs); put("clip:$clipId", "afo", 0) }
+        return id
+    }
+
+    /** Sound fade in and out, each at most half the clip. */
+    fun setAudioFades(clipId: String, inUs: Long, outUs: Long) = edit("Fade") {
+        val c = snapshot().clip(clipId) ?: return@edit
+        val most = c.durationUs / 2
+        put("clip:$clipId", "afi", inUs.coerceIn(0, most)); put("clip:$clipId", "afo", outUs.coerceIn(0, most))
+    }
+
+    /**
+     * Freeze frame: the clip is cut at [atUs] (if inside it) and a still of that moment ([imageMediaId],
+     * made by the platform) is put there for [holdUs], pushing what follows on the track right. The still
+     * keeps the clip's look, place and fill but not its motion. Returns the still's clip id.
+     */
+    fun freezeFrame(clipId: String, atUs: Long, imageMediaId: String, holdUs: Long = 3_000_000): String? = edit("Freeze frame") {
+        val c = snapshot().clip(clipId) ?: return@edit null
+        if (atUs < c.startUs || atUs > c.endUs) return@edit null
+        // (A snapshot inside an edit doesn't see its own changes: the new right half is moved by hand.)
+        val right = split(clipId, atUs)
+        snapshot().track(c.trackId)?.clips?.filter { it.startUs >= atUs }?.forEach { put("clip:${it.id}", "start", it.startUs + holdUs) }
+        right?.let { put("clip:$it", "start", atUs + holdUs) }
+        val id = newId()
+        val k = "clip:$id"
+        put(k, "track", c.trackId); put(k, "media", imageMediaId); put(k, "name", c.name + " (freeze)")
+        put(k, "start", atUs); put(k, "in", 0); put(k, "dur", holdUs); put(k, "speed", 1.0); put(k, "volume", 1.0)
+        copyLook(clipId, k)
+        for (motion in listOf("kf", "anim", "camPath")) put(k, motion, JsonNull)
         id
     }
 
@@ -326,6 +360,8 @@ class Editor internal constructor(
         put(k, "start", clip.endUs); put(k, "in", clip.inUs); put(k, "dur", clip.durationUs)
         put(k, "speed", clip.speed); put(k, "volume", clip.volume)
         if (clip.text != null) put(k, "text", clip.text)
+        if (clip.fadeInUs > 0) put(k, "afi", clip.fadeInUs)
+        if (clip.fadeOutUs > 0) put(k, "afo", clip.fadeOutUs)
         copyLook(clipId, k)
         id
     }

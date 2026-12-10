@@ -9,6 +9,7 @@ import com.editforge.desktop.media.FfmpegInstaller
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import com.editforge.core.model.MediaKind
+import com.editforge.core.model.RenderPlan
 import com.editforge.core.sync.LanBeacon
 import com.editforge.core.sync.Msg
 import com.editforge.core.sync.SyncHub
@@ -39,6 +40,7 @@ object AppDirs {
  * the LAN. The pairing code is generated once and shown in the app; phones need it to connect.
  */
 class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseable {
+    private val dataDir = dir
     private val settingsFile = File(dir, "device.properties")
     private val settings = Properties().apply { if (settingsFile.exists()) settingsFile.inputStream().use { load(it) } }
 
@@ -113,6 +115,30 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
         val sha = media.register(file)
         val m = e.addMedia(file.name, kind, durationUs, probe?.width ?: 0, probe?.height ?: 0, sha, file.length(), ext)
         return Triple(m, kind, durationUs)
+    }
+
+    /**
+     * Freeze frame: a still of [clipId] at timeline time [atUs] (its source frame, saved in the app's
+     * frames folder and added to the project), held for [holdUs]. Returns the still's clip id.
+     */
+    fun freezeFrame(projectId: String, clipId: String, atUs: Long, holdUs: Long = 3_000_000): String? {
+        val ff = ffmpeg ?: return null
+        val e = workspace.editor(projectId)
+        val p = e.snapshot()
+        val c = p.clip(clipId) ?: return null
+        val m = p.mediaOf(c)?.takeIf { it.kind == MediaKind.VIDEO } ?: return null
+        val src = m.sha256?.let { media.file(it) } ?: return null
+        // At the very end of the clip, its last frame.
+        val t = atUs.coerceIn(c.startUs, maxOf(c.startUs, c.endUs - 1_000_000L / p.canvas.fps.coerceAtLeast(1)))
+        val frames = File(dataDir, "frames").apply { mkdirs() }
+        val safe = c.name.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifEmpty { "Clip" }
+        var out = File(frames, "$safe freeze.png"); var n = 2
+        while (out.exists()) out = File(frames, "$safe freeze $n.png").also { n++ }
+        ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error", "-y", "-ss", Ffmpeg.secs(RenderPlan.sourceTimeUs(c, t)),
+            "-i", src.path, "-frames:v", "1", out.path))
+        if (!out.isFile || out.length() == 0L) return null
+        val (still, _, _) = importMedia(projectId, out)
+        return e.freezeFrame(clipId, atUs, still, holdUs)
     }
 
     private fun setting(key: String, default: () -> String): String =

@@ -26,6 +26,7 @@ Kotlin toolchain.
 | ![A keyframed layer: diamonds on the clip, keyframe controls](design/screens/desktop-keyframes.png) | |
 | ![Dragging a file from the media bin onto the timeline: a ghost shows where it lands](design/screens/desktop-bin-drag.png) | |
 | ![A 1.5 s dissolve between two clips, seen halfway through, with the Transitions panel](design/screens/desktop-transition.png) | |
+| ![Export choices over a freeze frame; the first clip's sound fades in and out](design/screens/desktop-export.png) | |
 
 Screenshots are rendered by the real app code in `desktop/src/test` (the phone shot is the shared
 UI at phone size, the same composables the APK runs).
@@ -66,6 +67,16 @@ UI at phone size, the same composables the APK runs).
   so nothing on the timeline moves. Where a clip has no footage past the cut, its first or last frame
   is held for the overlap. The sound cross-fades over the same time. Splitting a clip keeps its
   transition on the right-hand piece. Preview, scrubbing and export all show it (same FFmpeg graph).
+- **Export choices (Windows):** Export opens a panel: video (MP4) or sound only (M4A), resolution
+  (480p, 720p, 1080p, 2K, 4K, or the project's own), frame rate, and quality (Smaller file,
+  Recommended, Best), with the size and roughly how big the file will be. The phone still exports
+  straight away at the project's settings.
+- **Sound fades (Windows):** Fade in and Fade out sliders on any clip with sound (up to half the clip,
+  10 s), drawn as wedges on the clip. A split keeps the fade in on the left piece and the fade out on
+  the right one. The phone ignores them for now.
+- **Freeze frame (Windows):** **Freeze** holds the frame under the playhead for 3 seconds: the clip
+  is cut there, a still is put in, and the rest moves right. The still keeps the clip's look, place
+  and fill (not its motion) and is saved in the media bin as a picture. One undo step.
 - **Timeline on the phone:** CapCut's mobile timeline with the playhead fixed in the middle; tap to
   select, drag a selected clip to move it, drag its ends to trim.
 - **Media bin (Windows):** the left panel holds everything imported into the project, with a
@@ -284,7 +295,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide). Next: more transition kinds, export resolution choice, LUT import, effect track, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame. Next: more transition kinds, LUT import, effect track, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |

@@ -118,7 +118,8 @@ fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String
             onPickImage = { done -> pickFiles().firstOrNull()?.let { done(app.importMedia(id, it).first) } },
             fontFor = ::textFont,
             engine = engine, initialClip = initialClip, initialTab = initialTab, noEngine = { FfmpegNotice(app) },
-            onImportMedia = { pickFiles().forEach { app.importMedia(id, it) } })
+            onImportMedia = { pickFiles().forEach { app.importMedia(id, it) } },
+            onFreezeFrame = { clipId, at -> app.freezeFrame(id, clipId, at) })
     }
 }
 

@@ -530,6 +530,39 @@ class DesktopUiTest {
         dir.deleteRecursively()
     }
 
+    @Test fun exportChoicesFreezeAndFades() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui19").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Finish", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            val main = e.snapshot().mainTrack!!.id
+            app.import(id, main, 0, video(dir, "Lake.mp4", "testsrc2", 6))
+            val lake = e.snapshot().track(main)!!.clips.single()
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id) } }
+            waitForIdle()
+            // The playhead at 2 s, then Freeze: a 3 s still there, the rest after it.
+            val d = density.density
+            onNodeWithTag("timeline").performMouseInput { click(Offset(2 * 60f, 10 * d)) }
+            waitForIdle()
+            onNodeWithText("Freeze").performClick(); waitForIdle()
+            val clips = e.snapshot().track(main)!!.clips.sortedBy { it.startUs }
+            assertEquals(listOf(0L, 2_000_000L, 5_000_000L), clips.map { it.startUs })
+            assertEquals("Lake (freeze)", clips[1].name)
+            // Fades show on the clip as wedges.
+            e.setAudioFades(lake.id, 1_000_000, 1_000_000)
+            // Export opens the choices; 720p changes the size and the estimate.
+            onAllNodesWithText("Export")[0].performClick(); waitForIdle()
+            onNodeWithTag("export-size-720").performClick(); waitForIdle()
+            onNodeWithText("1280×720", substring = true).assertExists()
+            shot("desktop-export", screen())
+            onNodeWithTag("export-audio").performClick(); waitForIdle()
+            onNodeWithTag("export-size-720").assertDoesNotExist()
+            onNodeWithText("Cancel").performClick(); waitForIdle()
+            onNodeWithTag("export-go").assertDoesNotExist()
+        }
+    }
+
     @Test fun transitionsOnCutsWithKeysMarkersAndTheBin() = runDesktopComposeUiTest(1440, 900) {
         assumeTrue("ffmpeg not on PATH", ff != null)
         val dir = Files.createTempDirectory("ef-ui18").toFile()
