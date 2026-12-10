@@ -206,8 +206,9 @@ UI at phone size, the same composables the APK runs).
 - **Android has been tried on one real phone, by hand.** A video was edited on 0.9.2 with two audio
   sources mixed and exported, and the export came out right. The build machine still has no emulator:
   automated checks run under Robolectric (`ImportPreviewTest`, which caught the import crash of
-  0.9.0), which fakes the decoders. Tracking, chroma key, pinned layers and the newer features remain
-  untried on a device.
+  0.9.0, and the crash on closing the editor reported from a Samsung on 0.9.6, fixed in 0.9.7), which
+  fakes the decoders. Tracking, chroma key, pinned layers and the newer features remain untried on a
+  device.
 - **This is planar tracking, not a 3D camera solve.** After Effects' 3D Camera Tracker reconstructs
   the camera and lets you place things anywhere in a 3D scene; EditForge tracks flat surfaces. For
   text and green-screen clips stuck to walls, screens and signs that covers most real uses. Things

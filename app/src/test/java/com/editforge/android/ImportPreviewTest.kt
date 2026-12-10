@@ -35,6 +35,20 @@ class ImportPreviewTest {
         repeat(20) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(50) }
     }
 
+    /** 0.9.6 crashed on a Samsung when the editor closed: the preview let go of its view the wrong way. */
+    @Test fun closingThePreviewLetsGoOfItsViewWithoutCrashing() {
+        val engine = AndroidMediaEngine(app, app.media)
+        val first = android.view.SurfaceView(app); val second = android.view.SurfaceView(app)
+        engine.attach(first)
+        engine.detach(first)
+        // A rebuilt screen attaches its new view before the old one is disposed.
+        engine.attach(first); engine.attach(second)
+        engine.detach(first)
+        engine.detach(second)
+        engine.detach(second) // twice is harmless
+        settle()
+    }
+
     @Test fun importingVideoPicturesAndSilentClipsThenPreviewingDoesNotCrash() = runBlocking {
         val crashes = Collections.synchronizedList(mutableListOf<Throwable>())
         val before = Thread.getDefaultUncaughtExceptionHandler()

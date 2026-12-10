@@ -492,8 +492,28 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
 
     @Composable
     override fun Frame(project: Project, timeUs: Long, modifier: Modifier) {
-        AndroidView(factory = { SurfaceView(it).also { v -> player().setVideoSurfaceView(v) } }, modifier = modifier)
-        DisposableEffect(Unit) { onDispose { pause(); player?.clearVideoSurface() } }
+        val view = androidx.compose.runtime.remember { arrayOfNulls<SurfaceView>(1) }
+        AndroidView(factory = { SurfaceView(it).also { v -> view[0] = v; attach(v) } }, modifier = modifier)
+        DisposableEffect(Unit) { onDispose { pause(); view[0]?.let(::detach) } }
+    }
+
+    /** The view the preview draws into now (a newer one can be attached before the old one is let go). */
+    private var surface: SurfaceView? = null
+
+    internal fun attach(v: SurfaceView) {
+        surface = v
+        player().setVideoSurfaceView(v)
+    }
+
+    /**
+     * Lets go of [v] if the preview still draws into it. Media3 throws unless the view given is the one
+     * it holds (clearVideoSurface() with none crashed 0.9.6 when the editor closed), and taking the
+     * preview off the screen must never take the app down.
+     */
+    internal fun detach(v: SurfaceView) {
+        if (surface !== v) return
+        surface = null
+        runCatching { player?.clearVideoSurfaceView(v) }.onFailure { android.util.Log.w("EditForge", "clearing the preview surface", it) }
     }
 
     // ---- Export --------------------------------------------------------------------------------
@@ -599,6 +619,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
 
     fun release() {
         pause()
+        surface = null
         player?.release()
         player = null
         loadedKey = null
