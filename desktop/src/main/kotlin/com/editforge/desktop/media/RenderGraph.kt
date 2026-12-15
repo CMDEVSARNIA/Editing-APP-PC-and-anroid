@@ -207,11 +207,13 @@ class RenderGraph(
                     // The look runs on the frame at its final size (the canvas for camera clips, the fitted size otherwise).
                     val fit = fitInside(media.width, media.height).takeIf { !layer.clip.look.isEmpty && cam == null }
                     filters += src + chroma(layer.clip) +
-                        (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) + look(layer.clip, width, height) else "") +
+                        (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) +
+                            look(layer.clip, width, height, localS = (inp.offUs + fromUs - layer.clip.startUs) / 1e6) else "") +
                         retime +
                         when {
                             cam != null -> ""
-                            fit != null -> "scale=${fit.first}:${fit.second}," + look(layer.clip, fit.first, fit.second)
+                            fit != null -> "scale=${fit.first}:${fit.second}," + look(layer.clip, fit.first, fit.second,
+                                localS = (inp.offUs + fromUs - layer.clip.startUs) / 1e6, placeS = off)
                             else -> "scale=$width:$height:force_original_aspect_ratio=decrease,"
                         } + fade + "setsar=1[v$i]"
                     filters += "[$last][v$i]overlay=x='(W-w)/2$shift':y=(H-h)/2:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
@@ -220,6 +222,7 @@ class RenderGraph(
                 if (exit?.kind == TransitionKind.BLACK) last = dip(exit, last, i, away = false)
                 if (enter?.kind == TransitionKind.BLACK) last = dip(enter, last, i, away = true)
             }
+            last = effects(last)
             RenderPlan.textClips(project).filter { overlaps(it) }.forEachIndexed { i, clip ->
                 val text = clip.text.orEmpty()
                 val txt = File(workDir, "text-${Integer.toHexString(text.hashCode())}-${text.length}.txt").apply { if (!isFile) writeText(text) }
@@ -318,7 +321,7 @@ class RenderGraph(
             clip.opacityAt(clip.startUs) < 0.999 -> "colorchannelmixer=aa=${f(clip.opacityAt(clip.startUs))},format=yuva420p,"
             else -> ""
         }
-        val chain = head + "scale=$cw:$ch,format=yuva420p," + look(clip, cw, ch, offUs) + retime + "fps=$fps," + alpha +
+        val chain = head + "scale=$cw:$ch,format=yuva420p," + look(clip, cw, ch, offUs, localS = (offUs + fromUs - clip.startUs) / 1e6) + retime + "fps=$fps," + alpha +
             "pad=w=iw+4:h=ih+4:x=2:y=2:color=black@0,setsar=1,format=rgba,setpts=PTS-STARTPTS[out]"
         val script = File(workDir, "feed-${Integer.toHexString(chain.hashCode())}-${chain.length}.txt").apply { if (!isFile) writeText(chain) }
         // Source pixels → the unit square (the picture inside the border) → the layer's corners on the canvas.
@@ -378,7 +381,7 @@ class RenderGraph(
      * order the Android renderer uses: mirror, pixelate, blur, colour LUT, sharpen, RGB split,
      * vignette, grain. Every step keeps the alpha channel, so keyed and see-through layers stay so.
      */
-    private fun look(c: Clip, w: Int, h: Int, part: Long = 0): String {
+    private fun look(c: Clip, w: Int, h: Int, part: Long = 0, localS: Double = 0.0, placeS: Double = 0.0): String {
         val lk = c.look
         if (lk.isEmpty) return ""
         val tag = "lk" + Integer.toHexString(c.id.hashCode()) + "x" + part
@@ -400,7 +403,78 @@ class RenderGraph(
                 "[${tag}v][${tag}m]blend=all_mode=multiply,")
         }
         lk.effect(EffectKind.GRAIN)?.takeIf { it.amount > 0 }?.let { sb.append("format=yuva420p,noise=c0s=${Look.grainStrength(it.amount)}:c0f=t+u,") }
+        sb.append(moving(lk, w, h, localS, placeS))
         return sb.toString()
+    }
+
+    /**
+     * The look's moving effects. They run on the clip's own clock (t = seconds since it starts, so a
+     * still rendered mid-clip is the right moment of a shake or flash) and are put back at [placeS].
+     */
+    private fun moving(lk: Look, w: Int, h: Int, localS: Double, placeS: Double): String {
+        val fx = lk.effects.filter { it.kind.moving && it.amount > 0 }
+        if (fx.isEmpty()) return ""
+        val local = "setpts=PTS-STARTPTS+${f(localS)}/TB,"
+        val sb = StringBuilder("format=yuva420p,").append(local)
+        for (e in fx) {
+            val a = e.amount
+            when (e.kind) {
+                EffectKind.SHAKE -> {
+                    val m = f(1 - 0.12 * a)
+                    sb.append("crop=w=iw*$m:h=ih*$m:x='(iw-ow)/2*(1+sin(t*31)*sin(t*7.3))':y='(ih-oh)/2*(1+cos(t*27)*sin(t*5.1))',scale=$w:$h,")
+                }
+                // zoompan numbers its frames from 0 but passes on its input's end time as it is (in the
+                // input's time base): fed anything but time 0 on a 1/fps clock, a later fps filter pads
+                // the stream without end. So it gets time 0 and the clip's clock is added in the formula,
+                // then the frames go back on the clip's clock.
+                EffectKind.ZOOM_PULSE -> sb.append("setpts=PTS-STARTPTS,settb=1/$fps,zoompan=z='1+${f(0.3 * a)}*pow(max(0,1-mod(in_time+${f(localS)},0.75)/0.45),2)':" +
+                    "x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=${w}x$h:fps=$fps,").append(local)
+                EffectKind.FLASH -> sb.append("hue=b='${f(9 * a)}*pow(max(0,1-mod(t,1)/0.3),2)',")
+                EffectKind.GLITCH -> {
+                    val burst = "lt(mod(t,0.9),0.14)"
+                    val d = (w * 0.03 * a).roundToInt().coerceAtLeast(1)
+                    sb.append("crop=w=iw*0.94:h=ih:x='(iw-ow)/2+if($burst,(random(1)-0.5)*(iw-ow),0)':y=0,scale=$w:$h," +
+                        "rgbashift=rh=-$d:bh=$d:edge=smear:enable='$burst',hue=s='if($burst,2.2,1)',")
+                }
+                EffectKind.VHS -> {
+                    val d = (w * 0.006 * a).roundToInt() + 1
+                    sb.append("rgbashift=rh=-$d:bh=$d:edge=smear,hue=s=${f(1 - 0.35 * a)},gblur=sigma=${f(0.3 + 0.0015 * h * a)}," +
+                        "noise=c0s=${(18 * a).roundToInt().coerceAtLeast(1)}:c0f=t+u," +
+                        "drawgrid=w=iw:h=${(h / 180).coerceAtLeast(2)}:t=1:c=black@${f(0.3 * a)},")
+                }
+                EffectKind.OLD_FILM -> {
+                    // Sepia mixed in by the amount, a flicker of brightness, heavy grain.
+                    val sepia = listOf(.393, .769, .189, .349, .686, .168, .272, .534, .131)
+                    val id = listOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+                    val m = sepia.zip(id) { s, i -> f(i + (s - i) * a) }
+                    sb.append("colorchannelmixer=${m[0]}:${m[1]}:${m[2]}:0:${m[3]}:${m[4]}:${m[5]}:0:${m[6]}:${m[7]}:${m[8]},")
+                    sb.append("hue=b='${f(1.2 * a)}*sin(t*43)*sin(t*17)',noise=c0s=${(30 * a).roundToInt().coerceAtLeast(1)}:c0f=t+u,")
+                }
+                else -> {}
+            }
+        }
+        return sb.append("setpts=PTS-STARTPTS+${f(placeS)}/TB,").toString()
+    }
+
+    /**
+     * Effect tracks (adjustment layers): each effect clip's look over the picture so far, for its time
+     * only. The picture is split, the copy cut to the clip's time and given the look on the clip's own
+     * clock, and laid back over the original.
+     */
+    private fun effects(below: String): String {
+        var last = below
+        RenderPlan.effectClips(project).filter { it.endUs > fromUs && it.startUs < toUs }.forEachIndexed { i, c ->
+            val segStart = maxOf(c.startUs, fromUs); val segEnd = minOf(c.endUs, toUs)
+            val a = f((segStart - fromUs) / 1e6); val b = f((segEnd - fromUs) / 1e6)
+            val chain = look(c, width, height, part = 900_000L + i, localS = (segStart - c.startUs) / 1e6, placeS = (segStart - fromUs) / 1e6)
+            if (chain.isEmpty()) return@forEachIndexed
+            filters += "[$last]split[fa$i][fb$i]"
+            filters += "[fb$i]trim=start=$a:end=$b,setpts=PTS-STARTPTS+${f((segStart - c.startUs) / 1e6)}/TB," + chain +
+                "setpts=PTS-STARTPTS+$a/TB,format=yuv420p[fc$i]"
+            filters += "[fa$i][fc$i]overlay=0:0:eof_action=pass:enable='between(t,$a,$b)'[fx$i]"
+            last = "fx$i"
+        }
+        return last
     }
 
     /** The look's colour grade as a .cube file in the work folder (red fastest, as the format wants). */

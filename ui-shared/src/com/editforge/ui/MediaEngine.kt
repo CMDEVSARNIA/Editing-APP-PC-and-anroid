@@ -113,6 +113,9 @@ interface MediaEngine {
     /** True if preview and export play transitions between clips; without it the editor offers none. */
     val transitions: Boolean get() = false
 
+    /** True if it draws effect tracks and moving effects (shake, flash…); without it the editor doesn't offer them. */
+    val movingEffects: Boolean get() = false
+
     /** Decodes small grayscale frames for camera tracking. */
     val frames: FrameSource
 

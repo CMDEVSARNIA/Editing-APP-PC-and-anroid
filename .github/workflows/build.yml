@@ -91,7 +91,10 @@ jobs:
             | grep -E '^ffmpeg-n[0-9.]+-latest-win64-lgpl-[0-9.]+\.zip$' | sort -V | tail -1)
           echo "Using $ASSET"
           gh release download latest --repo BtbN/FFmpeg-Builds --pattern "$ASSET" --dir ffdl
-          unzip -q "ffdl/$ASSET" -d ffdl
+          # The runner image may not ship unzip; fall back to 7-Zip, then PowerShell.
+          if command -v unzip >/dev/null; then unzip -q "ffdl/$ASSET" -d ffdl
+          elif command -v 7z >/dev/null; then 7z x -y -bd -offdl "ffdl/$ASSET" >/dev/null
+          else powershell -NoProfile -Command "Expand-Archive -Force -Path 'ffdl/$ASSET' -DestinationPath ffdl"; fi
           DIR=desktop/appResources/windows-x64/ffmpeg
           mkdir -p "$DIR"
           cp ffdl/*/bin/ffmpeg.exe ffdl/*/bin/ffprobe.exe "$DIR"/

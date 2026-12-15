@@ -28,6 +28,7 @@ Kotlin toolchain.
 | ![A 1.5 s dissolve between two clips, seen halfway through, with the Transitions panel](design/screens/desktop-transition.png) | |
 | ![Export choices over a freeze frame; the first clip's sound fades in and out](design/screens/desktop-export.png) | |
 | ![Auto captions and an imported subtitle file, each on its own Captions track](design/screens/desktop-captions.png) | |
+| ![A Glitch clip on the Effects track over the footage, with the Effects tab open](design/screens/desktop-effects.png) | |
 
 Screenshots are rendered by the real app code in `desktop/src/test` (the phone shot is the shared
 UI at phone size, the same composables the APK runs).
@@ -153,8 +154,18 @@ UI at phone size, the same composables the APK runs).
   **Strength** slider and **Apply look to all clips on this track**.
 - **Adjust:** brightness, contrast, saturation, exposure, temperature, tint, highlights, shadows,
   fade, vignette and sharpen.
-- **Effects:** mirror, pixelate, blur, RGB split and film grain, each with an amount (shake and zoom
-  pulse are loop animations). Effects keep transparency, so they work on keyed green-screen layers.
+- **Effects:** mirror, pixelate, blur, RGB split and film grain, each with an amount. Effects keep
+  transparency, so they work on keyed green-screen layers.
+- **Moving effects and the Effects track (Windows):** the six most-used moving effects in short-form
+  editors: **Shake** (handheld camera shake), **Zoom pulse** (a punch-in about every ¾ s),
+  **Flash** (a white flash every second), **Glitch** (bursts of jitter and colour tearing), **VHS**
+  (soft, washed-out tape with colour bleed, scanlines and noise) and **Old film** (sepia, flicker,
+  heavy grain), each with an amount. Use them on one clip from the inspector's **Effects** tab, or
+  from the media bin's **Effects** tab: a click puts the effect on an **Effects track** at the
+  playhead for 3 s, and it changes everything beneath it (footage, overlays, pictures; not text or
+  captions, which stay readable). Drag or trim it like any clip; an Effects-track clip can also
+  carry filters and colour adjustments, like CapCut's adjustment layer. Effects run on the clip's own
+  clock, so a shake or pulse looks the same wherever the clip sits.
 - **How both apps get the same colours:** the filter and colour sliders are one function in shared
   code that becomes a 33×33×33 colour lookup table; Windows gives it to FFmpeg's `lut3d`, Android to
   Media3's `SingleColorLut`. The Windows tests check rendered pixels against that function. Spatial
@@ -207,8 +218,8 @@ UI at phone size, the same composables the APK runs).
   still run (it shares the editor screens with Windows). The viewer handles show on the phone too,
   but while dragging only the outline moves (no live cut-out there), and the layer jumps to its new
   place when the frame updates. No new phone features until Windows is in good shape. **The phone
-  plays plain cuts:** transitions made on Windows sync to it but aren't drawn or exported there yet,
-  and the phone doesn't offer them.
+  plays plain cuts:** transitions, moving effects and Effects-track clips made on Windows sync to it
+  but aren't drawn or exported there yet, and the phone doesn't offer them.
 - **The Windows viewer is still one FFmpeg run per frame** (about 45 ms to start plus decoding from
   the last keyframe, so 130–270 ms per still). Dragging and sliders are live because they move a
   cut-out, but scrubbing is still limited by this. A decoder that stays open is the next big speed-up.
@@ -238,13 +249,13 @@ UI at phone size, the same composables the APK runs).
 - Export resolution is fixed at the 1080-class size (no 720p/2K/4K choice yet).
 - **No proxies yet:** phones download every file of every project, full size.
 - Looks apply to footage and pictures, not to text, and can't be keyframed yet. No custom LUT
-  (.cube) import yet, and no effect track (CapCut's adjustment layer over several clips): a look
-  belongs to one clip, with "Apply to all" for the track.
+  (.cube) import yet. Effects-track clips work on Windows only. Effects can't be keyframed (their
+  amount is fixed for the clip).
 - On Android the colour table is 8-bit (Windows: floating point), grain is a different random
   pattern, pixelate averages 16 samples per block instead of every pixel, and big blurs use spread-out
   taps, so the phone can differ from the PC by a level or two, or show faint banding on very strong
   blur. Untested on a device, like the rest of Android.
-- No transitions, captions or AI yet.
+- AI beyond auto captions isn't there yet.
 - Sync is LAN-only and **the connection is not encrypted** (the pairing code keeps strangers out, but
   don't use it on untrusted networks). Pinned TLS with QR pairing is next.
 
@@ -306,7 +317,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame. Next: more transition kinds, LUT import, effect track, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame, ✅ effects track and moving effects (shake, zoom pulse, flash, glitch, VHS, old film). Next: more transition kinds, LUT import, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** ◐ | ✅ Auto captions on Windows (whisper.cpp), ✅ subtitle import / .srt export. Next: noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |

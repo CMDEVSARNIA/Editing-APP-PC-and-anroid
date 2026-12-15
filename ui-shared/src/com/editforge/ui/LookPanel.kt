@@ -107,13 +107,13 @@ fun AdjustSection(clip: Clip, editor: Editor) {
     }
 }
 
-/** Effects: mirror, pixelate, blur, RGB split, grain, each with an amount. */
+/** Effects, each with an amount: mirror, pixelate, blur, RGB split, grain, and where [moving] the moving ones (shake, flash…). */
 @Composable
-fun VideoEffectsSection(clip: Clip, editor: Editor) {
+fun VideoEffectsSection(clip: Clip, editor: Editor, moving: Boolean = false) {
     val lk = clip.look
     SectionLabel("Effects")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        EffectKind.entries.forEach { k ->
+        EffectKind.entries.filter { moving || !it.moving }.forEach { k ->
             val on = lk.effect(k) != null
             FilterChip(on, { editor.setLook(clip.id, lk.withEffect(k, if (on) null else k.defaultAmount), if (on) "${k.label} off" else k.label) },
                 label = { Text(k.label) }, colors = chipColors)
@@ -122,6 +122,7 @@ fun VideoEffectsSection(clip: Clip, editor: Editor) {
     lk.effects.filter { it.kind.hasAmount }.forEach { fx ->
         KeySlider(fx.kind.label, fx.amount, 0.0..1.0) { editor.setLook(clip.id, lk.withEffect(fx.kind, it), fx.kind.label) }
     }
-    Text("Shake and zoom pulse are loop animations (Animation tab).", color = Mist, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+    Text(if (moving) "To put an effect over several clips at once, use the Effects tab on the left: it goes on an Effects track."
+        else "Shake and zoom pulse are loop animations (Animation tab).", color = Mist, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
     Box(Modifier.height(2.dp))
 }

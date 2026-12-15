@@ -553,7 +553,7 @@ private fun TrackHeader(p: Project, t: Track, a: TrackActions) {
     var open by remember { mutableStateOf(false) }
     val main = t.id == p.mainTrack?.id
     val state = listOfNotNull(
-        when { main -> "Main"; t.visual -> "Layer"; t.kind == TrackKind.TEXT -> "Text"; t.kind == TrackKind.AUDIO -> "Audio"; else -> null },
+        when { main -> "Main"; t.visual -> "Layer"; t.kind == TrackKind.TEXT -> "Text"; t.kind == TrackKind.AUDIO -> "Audio"; t.kind == TrackKind.EFFECT -> "Effects"; else -> null },
         "hidden".takeIf { t.hidden }, "muted".takeIf { t.muted && t.kind != TrackKind.TEXT },
     ).joinToString(" · ")
     androidx.compose.foundation.layout.Box {

@@ -19,6 +19,10 @@ object RenderPlan {
     fun textClips(p: Project): List<Clip> =
         p.tracks.filter { it.kind == TrackKind.TEXT && !it.hidden }.flatMap { it.clips }.filter { !it.text.isNullOrBlank() }
 
+    /** Clips on visible effect tracks (adjustment layers): their look applies to every picture beneath, in track order. */
+    fun effectClips(p: Project): List<Clip> =
+        p.tracks.filter { it.kind == TrackKind.EFFECT && !it.hidden }.flatMap { it.clips }.filter { !it.look.isEmpty }
+
     fun audioLayers(p: Project): List<Layer> =
         p.tracks.filter { !it.muted && (it.kind == TrackKind.VIDEO || it.kind == TrackKind.OVERLAY || it.kind == TrackKind.AUDIO) }
             .flatMap { t -> t.clips.map { Layer(t, it, p.mediaOf(it)) } }

@@ -165,7 +165,7 @@ fun EditorScreen(
                 }
                 InspectorTab.FILTERS -> FilterSection(c, editor)
                 InspectorTab.ADJUST -> AdjustSection(c, editor)
-                InspectorTab.EFFECTS -> VideoEffectsSection(c, editor)
+                InspectorTab.EFFECTS -> VideoEffectsSection(c, editor, moving = engine?.movingEffects == true)
                 InspectorTab.ANIMATION -> AnimationSection(c, editor)
             }
         }
@@ -280,7 +280,8 @@ fun EditorScreen(
                     if (showBin) MediaBin(project, engine, view, onImportMedia, onAdd = { m -> placeMedia(m, null, playheadNow(), false) },
                         onDrop = { m, root -> view.dropAt(project, root, playheadNow(), m.durationUs)?.let { (track, at) -> placeMedia(m, track, at, true) } },
                         onHide = { showBin = false }, modifier = Modifier.width(250.dp).fillMaxHeight(),
-                        onTransition = if (engine?.transitions == true) addTransition else null)
+                        onTransition = if (engine?.transitions == true) addTransition else null,
+                        onEffect = if (engine?.movingEffects == true) { k -> selected = editor.addEffect(k, playheadNow()); selectedCutId = null } else null)
                     else MediaBinTab({ showBin = true })
                     Preview(project, playheadNow, engine, missing, transfers, Modifier.weight(1f).fillMaxHeight().padding(20.dp), overlay, noEngine)
                     inspector(Modifier.width(300.dp).fillMaxHeight())
@@ -518,6 +519,8 @@ private fun Preview(
 
 private fun inspectorTabs(project: Project, c: Clip): List<InspectorTab> {
     val kind = project.track(c.trackId)?.kind
+    // An effect clip is all look: its effects first, then a filter and adjustments for everything beneath.
+    if (kind == TrackKind.EFFECT) return listOf(InspectorTab.EFFECTS, InspectorTab.FILTERS, InspectorTab.ADJUST)
     val picture = c.mediaId?.let { id -> project.media.firstOrNull { it.id == id } }?.kind.let { it != null && it != com.editforge.core.model.MediaKind.AUDIO }
     return buildList {
         if (!c.text.isNullOrEmpty() || kind == TrackKind.TEXT) add(InspectorTab.TEXT)

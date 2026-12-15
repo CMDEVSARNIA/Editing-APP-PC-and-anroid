@@ -79,6 +79,7 @@ class DesktopMediaEngine(
     override val export: StateFlow<ExportState?> = _export.asStateFlow()
     override val drawsText = true
     override val transitions = true
+    override val movingEffects = true
     private val _problem = MutableStateFlow<String?>(null)
     override val problem: StateFlow<String?> = _problem.asStateFlow()
     private val _frameProject = MutableStateFlow<Project?>(null)

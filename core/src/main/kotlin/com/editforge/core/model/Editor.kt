@@ -393,6 +393,29 @@ class Editor internal constructor(
     /** Moves, scales or turns a layer (relative to its default spot, or within its surface when pinned). */
     fun setTextStyle(clipId: String, style: TextStyle) = edit("Text style") { put("clip:$clipId", "style", style.encode()) }
 
+    /**
+     * An effect over everything beneath it (CapCut's Effects): a clip on an effect track from [atUs]
+     * for [durationUs], on the first effect track free there, or a new one. One undo step.
+     */
+    fun addEffect(kind: EffectKind, atUs: Long, durationUs: Long = 3_000_000): String = edit("Add ${kind.label}") {
+        val p = snapshot()
+        val start = atUs.coerceAtLeast(0)
+        val track = p.tracks.firstOrNull { it.kind == TrackKind.EFFECT && !it.locked && it.freeBetween(start, start + durationUs) }?.id ?: run {
+            val names = p.tracks.map { it.name }.toSet()
+            val id = newId()
+            put("track:$id", "kind", TrackKind.EFFECT.name)
+            put("track:$id", "name", (listOf("Effects") + (2..999).map { "Effects $it" }).first { it !in names })
+            put("track:$id", "order", (p.tracks.maxOfOrNull { it.order } ?: 0.0) + 1.0)
+            id
+        }
+        val id = newId()
+        val k = "clip:$id"
+        put(k, "track", track); put(k, "media", null as String?); put(k, "name", kind.label)
+        put(k, "start", start); put(k, "in", 0); put(k, "dur", durationUs); put(k, "speed", 1.0); put(k, "volume", 1.0)
+        put(k, "look", Look(effects = listOf(VideoEffect(kind, kind.defaultAmount))).encode())
+        id
+    }
+
     /** Gives every clip on the text track [trackId] the same look (CapCut's "Apply to all captions"). */
     fun setTrackTextStyle(trackId: String, style: TextStyle) = edit("Style all on track") {
         snapshot().track(trackId)?.clips?.forEach { put("clip:${it.id}", "style", style.encode()) }

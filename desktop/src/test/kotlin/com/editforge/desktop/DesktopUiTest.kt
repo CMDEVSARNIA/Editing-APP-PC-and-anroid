@@ -419,7 +419,7 @@ class DesktopUiTest {
             shot("desktop-filters", screen())
             onNodeWithText("Adjust").performClick(); waitForIdle()
             onNodeWithText("Vignette", substring = true).assertExists()
-            onNodeWithText("Effects").performClick(); waitForIdle()
+            onAllNodesWithText("Effects")[1].performClick(); waitForIdle() // [0] is the media bin's Effects tab
             onNodeWithText("RGB split").assertExists()
             onNodeWithText("Grain  25%").assertExists() // its amount slider, since grain is on
             // The Edit tab still holds the clip's chroma key, camera and position tools.
@@ -528,6 +528,39 @@ class DesktopUiTest {
             assertEquals(0.0, dx().rotation, 1e-9)
         }
         dir.deleteRecursively()
+    }
+
+    @Test fun effectsTabPutsMovingEffectsOnAnEffectsTrack() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        val dir = Files.createTempDirectory("ef-ui21").toFile()
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Effects", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            val main = e.snapshot().mainTrack!!.id
+            app.import(id, main, 0, video(dir, "Lake.mp4", "testsrc2", 6))
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { emptyList() }, initialProject = id) } }
+            waitForIdle()
+            val d = density.density
+            onNodeWithTag("timeline").performMouseInput { click(Offset(1 * 60f, 10 * d)) }
+            onNodeWithTag("bin-tab-Effects").performClick(); waitForIdle()
+            onNodeWithTag("fx-GLITCH").performClick(); waitForIdle()
+            val fxTrack = e.snapshot().tracks.single { it.kind == TrackKind.EFFECT }
+            val fx = fxTrack.clips.single()
+            assertEquals(1_000_000L to 4_000_000L, fx.startUs to fx.endUs)
+            assertEquals(com.editforge.core.model.EffectKind.GLITCH, fx.look.effects.single().kind)
+            // Its panel: the effect's amount, and other effects can join it.
+            // (Each name is in the Effects tab too: the inspector's chip is the second.)
+            onAllNodesWithText("Glitch")[1].assertExists()
+            onAllNodesWithText("Shake")[1].performClick(); waitForIdle()
+            assertEquals(listOf("SHAKE", "GLITCH"), e.snapshot().clip(fx.id)!!.look.effects.map { it.kind.name })
+            // A second one at the same time goes on a second Effects track.
+            onNodeWithTag("fx-FLASH").performClick(); waitForIdle()
+            assertEquals(2, e.snapshot().tracks.count { it.kind == TrackKind.EFFECT })
+            e.undo(); waitForIdle()
+            onNodeWithTag("timeline").performMouseInput { click(Offset(1.05f * 60f, 10 * d)) }
+            waitForIdle(); Thread.sleep(2_000); waitForIdle()
+            shot("desktop-effects", screen())
+        }
     }
 
     @Test fun autoCaptionsAndSubtitleImport() = runDesktopComposeUiTest(1440, 900) {

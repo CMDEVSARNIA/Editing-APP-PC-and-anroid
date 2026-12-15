@@ -68,13 +68,16 @@ fun MediaBin(
     modifier: Modifier = Modifier,
     /** Puts a transition on the selected cut (or the one nearest the playhead). Null: no Transitions tab. */
     onTransition: ((TransitionKind) -> Unit)? = null,
+    /** Puts an effect on an Effects track at the playhead. Null: no Effects tab. */
+    onEffect: ((com.editforge.core.model.EffectKind) -> Unit)? = null,
 ) {
     val used = remember(project) { project.tracks.flatMap { t -> t.clips.mapNotNull { it.mediaId } }.toSet() }
     var tab by remember { mutableStateOf(0) }
     Column(modifier.background(NightLow).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (onTransition == null) SectionLabel("Media")
-            else listOf("Media", "Transitions").forEachIndexed { i, label ->
+            val tabs = listOfNotNull("Media", "Transitions".takeIf { onTransition != null }, "Effects".takeIf { onEffect != null })
+            if (tabs.size == 1) SectionLabel("Media")
+            else tabs.forEachIndexed { i, label ->
                 Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = if (tab == i) Snow else Mist,
                     modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(if (tab == i) NightCard else Color.Transparent)
                         .clickable { tab = i }.padding(horizontal = 8.dp, vertical = 4.dp).testTag("bin-tab-$label"))
@@ -85,7 +88,9 @@ fun MediaBin(
                     .padding(horizontal = 8.dp))
             }
         }
-        if (tab == 1 && onTransition != null) { TransitionList(onTransition); return@Column }
+        val tabName = listOfNotNull("Media", "Transitions".takeIf { onTransition != null }, "Effects".takeIf { onEffect != null }).getOrElse(tab) { "Media" }
+        if (tabName == "Transitions" && onTransition != null) { TransitionList(onTransition); return@Column }
+        if (tabName == "Effects" && onEffect != null) { EffectList(onEffect); return@Column }
         if (onImport != null) QuietButton("Import", onImport, modifier = Modifier.fillMaxWidth(),
             hint = "Add video, pictures or music to the project (not the timeline yet)")
         if (project.media.isEmpty()) {
@@ -189,6 +194,31 @@ internal fun TransitionPicture(k: TransitionKind, modifier: Modifier) {
                 drawRect(a, size = size.copy(width = size.width * 0.45f))
                 drawRect(b, topLeft = androidx.compose.ui.geometry.Offset(size.width * 0.45f, 0f), size = size.copy(width = size.width * 0.55f))
                 drawLine(Snow, androidx.compose.ui.geometry.Offset(size.width * 0.45f, 0f), androidx.compose.ui.geometry.Offset(size.width * 0.45f, size.height), 2f)
+            }
+        }
+    }
+}
+
+/** The Effects tab: moving effects first, then the still ones. A click puts one on an Effects track at the playhead, over everything beneath. */
+@Composable
+private fun EffectList(onPick: (com.editforge.core.model.EffectKind) -> Unit) {
+    Text("Click one to put it at the playhead for 3 s, over everything beneath it. Drag its ends on the timeline to change when it runs.",
+        color = Mist, fontSize = 12.sp)
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        com.editforge.core.model.EffectKind.entries.sortedBy { !it.moving }.forEach { k ->
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(NightCard).clickable { onPick(k) }
+                    .padding(8.dp).testTag("fx-${k.name}"),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(Modifier.size(34.dp).clip(RoundedCornerShape(6.dp)).background(if (k.moving) Coral else Teal.copy(alpha = 0.7f)),
+                    contentAlignment = Alignment.Center) {
+                    Text(k.label.take(1), color = Night, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(k.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(k.hint, fontSize = 11.sp, color = Mist, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }

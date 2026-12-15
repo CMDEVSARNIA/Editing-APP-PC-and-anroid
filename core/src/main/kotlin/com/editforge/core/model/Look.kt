@@ -103,12 +103,20 @@ data class Adjust(
 }
 
 /** Video effects (CapCut's "Effects" tab), each with an amount 0–1 unless [hasAmount] is false. */
-enum class EffectKind(val label: String, val hasAmount: Boolean = true, val defaultAmount: Double = 0.5) {
-    MIRROR("Mirror", hasAmount = false, defaultAmount = 1.0),
-    PIXELATE("Pixelate", defaultAmount = 0.4),
-    BLUR("Blur", defaultAmount = 0.4),
-    RGB_SPLIT("RGB split", defaultAmount = 0.4),
-    GRAIN("Grain", defaultAmount = 0.4),
+enum class EffectKind(val label: String, val hasAmount: Boolean = true, val defaultAmount: Double = 0.5,
+                      /** Changes over time (Windows draws these; the phone skips them for now). */
+                      val moving: Boolean = false, val hint: String = "") {
+    MIRROR("Mirror", hasAmount = false, defaultAmount = 1.0, hint = "Left half mirrored onto the right"),
+    PIXELATE("Pixelate", defaultAmount = 0.4, hint = "Big square pixels"),
+    BLUR("Blur", defaultAmount = 0.4, hint = "Soft focus"),
+    RGB_SPLIT("RGB split", defaultAmount = 0.4, hint = "Colour fringes"),
+    GRAIN("Grain", defaultAmount = 0.4, hint = "Film noise"),
+    SHAKE("Shake", moving = true, hint = "Handheld camera shake"),
+    ZOOM_PULSE("Zoom pulse", moving = true, hint = "Punches in on a beat, about every ¾ s"),
+    FLASH("Flash", moving = true, hint = "A white flash every second"),
+    GLITCH("Glitch", moving = true, hint = "Bursts of jitter and colour tearing"),
+    VHS("VHS", moving = true, hint = "Old tape: soft, washed out, colour bleed, scanlines, noise"),
+    OLD_FILM("Old film", moving = true, hint = "Sepia, flicker and heavy grain"),
 }
 
 data class VideoEffect(val kind: EffectKind, val amount: Double)
