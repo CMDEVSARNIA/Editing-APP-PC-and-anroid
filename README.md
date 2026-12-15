@@ -13,7 +13,7 @@ Kotlin toolchain.
 > camera tracking, and After Effects–style surface tracking with layers pinned to it. Live phone↔PC sync, real video preview, H.264 export and media
 > transfer between devices work. Windows is tested end to end against real FFmpeg; the **Android
 > preview and export compile but have not yet run on a real phone** (see [Not yet](#not-yet-be-aware)).
-> Captions and AI are later phases. See [Roadmap](#roadmap).
+> Auto captions run on Windows; other AI features are later phases. See [Roadmap](#roadmap).
 
 ![Brand sheet](design/brand-sheet.png)
 
@@ -27,6 +27,7 @@ Kotlin toolchain.
 | ![Dragging a file from the media bin onto the timeline: a ghost shows where it lands](design/screens/desktop-bin-drag.png) | |
 | ![A 1.5 s dissolve between two clips, seen halfway through, with the Transitions panel](design/screens/desktop-transition.png) | |
 | ![Export choices over a freeze frame; the first clip's sound fades in and out](design/screens/desktop-export.png) | |
+| ![Auto captions and an imported subtitle file, each on its own Captions track](design/screens/desktop-captions.png) | |
 
 Screenshots are rendered by the real app code in `desktop/src/test` (the phone shot is the shared
 UI at phone size, the same composables the APK runs).
@@ -77,6 +78,15 @@ UI at phone size, the same composables the APK runs).
 - **Freeze frame (Windows):** **Freeze** holds the frame under the playhead for 3 seconds: the clip
   is cut there, a still is put in, and the rest moves right. The still keeps the clip's look, place
   and fill (not its motion) and is saved in the media bin as a picture. One undo step.
+- **Captions (Windows):** **Captions ▾ → Auto captions** listens to the project's sound and puts
+  what's said on a new Captions track, one text clip per phrase, timed to the speech. It runs on the
+  PC with [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and OpenAI's Whisper *base* model
+  (both MIT): nothing is uploaded. The first time it asks, then downloads about 150 MB into
+  EditForge's folder. The language is detected. **Import subtitles** reads an .srt or .vtt file onto
+  its own track. Captions are ordinary text clips: select one to fix a word, and **Use this style for
+  the whole track** restyles them all. Export can also save them as an .srt next to the video.
+  *Not yet tried with real speech:* the build machine can't download the model, so the tests use a
+  stand-in for whisper-cli that checks it gets a 16 kHz mono WAV of the mix and answers like it.
 - **Timeline on the phone:** CapCut's mobile timeline with the playhead fixed in the middle; tap to
   select, drag a selected clip to move it, drag its ends to trim.
 - **Media bin (Windows):** the left panel holds everything imported into the project, with a
@@ -297,7 +307,7 @@ each on Android + Windows, with library licenses).
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
 | **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame. Next: more transition kinds, LUT import, effect track, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
-| **3 · AI (on device)** | Auto captions (whisper.cpp), noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
+| **3 · AI (on device)** ◐ | ✅ Auto captions on Windows (whisper.cpp), ✅ subtitle import / .srt export. Next: noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |
 

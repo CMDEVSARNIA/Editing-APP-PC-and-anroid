@@ -114,6 +114,20 @@ class DesktopMediaEngine(
     private fun previewSize(p: Project) = RenderGraph.fit(p.canvas.width, p.canvas.height, 960, 540)
 
     /** One composited frame at [t], at preview size, as BGRA. Exposed for tests. */
+    /** The project's sound mix as a mono WAV at [rate] Hz (for speech recognition). Blocking. */
+    fun mixWav(p: Project, out: File, rate: Int = 16_000) {
+        val job = Files.createTempDirectory(work.toPath(), "mix").toFile()
+        try {
+            val g = graph(p, 0, p.durationUs, 64, 64, job)
+            val log = File(job, "ffmpeg.log")
+            val proc = ff.start(g.build(video = false) + listOf("-map", "[aout]", "-ac", "1", "-ar", "$rate", "-c:a", "pcm_s16le",
+                "-t", Ffmpeg.secs(g.durationUs), "-y", out.path), job, log)
+            check(proc.waitFor() == 0 && out.isFile) { "Couldn't mix the sound: " + log.readText().lines().lastOrNull { it.isNotBlank() }.orEmpty() }
+        } finally {
+            job.deleteRecursively()
+        }
+    }
+
     fun renderFrameBgra(p: Project, t: Long, base: String = "black", rough: Boolean = false): Pair<Pair<Int, Int>, ByteArray> {
         val (w, h) = previewSize(p)
         LayerFeeds(ff, work).use { feeds ->
@@ -359,7 +373,12 @@ class DesktopMediaEngine(
             _export.value = when {
                 code == 0 && target.isFile && layerError != null -> ExportState(0f, "", error = "Export failed: $layerError", running = false)
                     .also { target.delete() }
-                code == 0 && target.isFile -> ExportState(1f, "Saved", outputPath = target.path, running = false)
+                code == 0 && target.isFile -> {
+                    if (settings.subtitles) com.editforge.core.model.Subtitles.cues(project).takeIf { it.isNotEmpty() }?.let { cues ->
+                        File(target.parentFile, target.nameWithoutExtension + ".srt").writeText(com.editforge.core.model.Subtitles.srt(cues))
+                    }
+                    ExportState(1f, "Saved", outputPath = target.path, running = false)
+                }
                 _export.value?.message == "Cancelled" -> null
                 else -> ExportState(0f, "", error = "Export failed: " + log.readText().lines().lastOrNull { it.isNotBlank() }.orEmpty(), running = false)
                     .also { target.delete() }

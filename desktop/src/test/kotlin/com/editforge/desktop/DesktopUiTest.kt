@@ -530,6 +530,46 @@ class DesktopUiTest {
         dir.deleteRecursively()
     }
 
+    @Test fun autoCaptionsAndSubtitleImport() = runDesktopComposeUiTest(1440, 900) {
+        assumeTrue("ffmpeg not on PATH", ff != null)
+        assumeTrue("needs a POSIX shell for the stand-in whisper", !com.editforge.desktop.media.Whisper.windows)
+        val dir = Files.createTempDirectory("ef-ui20").toFile()
+        val srt = File(dir, "extra.srt").apply { writeText("1\n00:00:04,000 --> 00:00:05,000\nFrom a file\n") }
+        DesktopApp(dir, listen = false).use { app ->
+            val id = app.workspace.createProject("Talk", com.editforge.core.model.Canvas.Landscape)
+            val e = app.workspace.editor(id)
+            app.import(id, e.snapshot().mainTrack!!.id, 0, video(dir, "Lake.mp4", "testsrc2", 6))
+            val fake = CaptionsPipelineTest().fakeWhisper(File(dir, "whisper").apply { mkdirs() })
+            app.captions = DesktopCaptions(File(dir, "whisper"), { app.engine }, locate = { fake })
+            setContent { EditForgeTheme(Outfit) { AppRoot(app, pickFiles = { listOf(srt) }, initialProject = id) } }
+            waitForIdle()
+            onNodeWithText("Captions ▾").performClick(); waitForIdle()
+            onNodeWithText("Auto captions").performClick(); waitForIdle()
+            onNodeWithTag("captions-start").performClick()
+            waitUntil(timeoutMillis = 60_000) { runCatching { onNodeWithTag("captions-close").assertExists() }.isSuccess }
+            onNodeWithText("2 captions", substring = true).assertExists()
+            onNodeWithTag("captions-close").performClick(); waitForIdle()
+            val captions = e.snapshot().tracks.single { it.name == "Captions" }
+            assertEquals(listOf("Hello from the lake", "Second line"), captions.clips.map { it.text })
+            // A subtitle file goes on a track of its own.
+            onNodeWithText("Captions ▾").performClick(); waitForIdle()
+            onNodeWithText("Import subtitles").performClick(); waitForIdle()
+            assertEquals(listOf("From a file"), e.snapshot().tracks.single { it.name == "Captions 2" }.clips.map { it.text })
+            // Restyle one caption, then give the whole track its look.
+            val first = captions.clips.first()
+            e.setTextStyle(first.id, com.editforge.core.model.TextStyle.PRESETS.first { it.first == "Caption" }.second)
+            onNodeWithTag("timeline").performMouseInput {
+                click(Offset(1.0f * 60f, (24 + e.snapshot().displayTracks.indexOfFirst { it.id == captions.id } * 52 + 23) * density))
+            }
+            waitForIdle()
+            onNodeWithText("Use this style for the whole track").performClick(); waitForIdle()
+            assertEquals(1, e.snapshot().track(captions.id)!!.clips.map { it.style }.toSet().size)
+            onNodeWithTag("timeline").performMouseInput { click(Offset(1.0f * 60f, 10 * density)) }
+            waitForIdle(); Thread.sleep(2_000); waitForIdle()
+            shot("desktop-captions", screen())
+        }
+    }
+
     @Test fun exportChoicesFreezeAndFades() = runDesktopComposeUiTest(1440, 900) {
         assumeTrue("ffmpeg not on PATH", ff != null)
         val dir = Files.createTempDirectory("ef-ui19").toFile()

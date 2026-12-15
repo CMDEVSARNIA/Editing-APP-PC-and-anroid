@@ -50,6 +50,12 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
 
     val workspace = Workspace(deviceId, FileOpStore(File(dir, "projects")))
     val media = MediaStore(File(dir, "media"))
+
+    /** Auto captions: on Windows (whisper.cpp is fetched on first use), elsewhere when whisper-cli is installed. */
+    var captions: DesktopCaptions? = run {
+        val onPath = System.getenv("PATH").orEmpty().split(File.pathSeparator).any { File(it, "whisper-cli").canExecute() }
+        if (com.editforge.desktop.media.Whisper.windows || onPath) DesktopCaptions(File(dir, "whisper"), { engine }) else null
+    }
     val hub = SyncHub(workspace, deviceName, pairCode, media)
     /** Where EditForge puts the FFmpeg it downloads itself ([installFfmpeg]). */
     val ffmpegDir = File(dir, "ffmpeg")

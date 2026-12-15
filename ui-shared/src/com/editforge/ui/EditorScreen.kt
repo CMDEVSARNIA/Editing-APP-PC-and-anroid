@@ -16,6 +16,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -94,6 +95,10 @@ fun EditorScreen(
     onImportMedia: (() -> Unit)? = null,
     /** Freeze frame: makes a still of the clip at the playhead and holds it there. Returns the still's clip id. */
     onFreezeFrame: ((clipId: String, atUs: Long) -> String?)? = null,
+    /** Speech to captions on this device; null where there's none. */
+    captions: AutoCaptions? = null,
+    /** Picks a subtitle file and reads it (null: nothing picked). */
+    onImportCaptions: (() -> List<com.editforge.core.model.Cue>?)? = null,
 ) {
     val revision by workspace.revision.collectAsState()
     val peers by hub.peers.collectAsState()
@@ -167,6 +172,8 @@ fun EditorScreen(
     } }
 
     var exportOpen by remember { mutableStateOf(false) }
+    var captionsOpen by remember { mutableStateOf(false) }
+    val captionJob by (captions?.job ?: remember { kotlinx.coroutines.flow.MutableStateFlow<CaptionJob?>(null) }).collectAsState()
     var exportSettings by remember { mutableStateOf(ExportSettings()) }
     val live = if (peers.isEmpty()) "Only on this device" else "Live with " + peers.joinToString { it.name }
     val actions = EditActions(
@@ -200,6 +207,8 @@ fun EditorScreen(
         export = engine?.let { e -> { if (e.exportOptions) exportOpen = true else e.startExport(project) } },
         freeze = onFreezeFrame?.let { f -> { freezable(project, clip, playheadNow())?.let { c -> f(c.id, playheadNow())?.let { selected = it } } } },
         canFreeze = freezable(project, clip, playheadState.longValue) != null,
+        autoCaptions = captions?.let { { captionsOpen = true } },
+        importCaptions = onImportCaptions?.let { f -> { f()?.takeIf { it.isNotEmpty() }?.let { cues -> editor.addCaptions(cues); selected = null } } },
         togglePlay = engine?.let { togglePlay },
         playing = playing,
     )
@@ -307,6 +316,9 @@ fun EditorScreen(
         }
         val ex = exportState
         if (ex != null && engine != null) ExportSheet(ex, engine, Modifier.align(Alignment.Center))
+        else if (captionsOpen && captions != null) CaptionsSheet(captions, captionJob,
+            onStart = { captions.start(project) { cues -> scope.launch { editor.addCaptions(cues) } } }, // edits on the UI thread
+            onClose = { captions.dismiss(); captionsOpen = false }, modifier = Modifier.align(Alignment.Center))
         else if (exportOpen && engine != null) ExportDialog(project, exportSettings, { exportSettings = it },
             onExport = { exportOpen = false; engine.startExport(project, exportSettings) }, onCancel = { exportOpen = false },
             modifier = Modifier.align(Alignment.Center))
@@ -377,6 +389,7 @@ private class EditActions(
     val setAspect: (Int, Int) -> Unit, val hasClip: Boolean, val canSplit: Boolean = hasClip,
     val export: (() -> Unit)?, val togglePlay: (() -> Unit)?, val playing: Boolean,
     val freeze: (() -> Unit)? = null, val canFreeze: Boolean = false,
+    val autoCaptions: (() -> Unit)? = null, val importCaptions: (() -> Unit)? = null,
 )
 
 @Composable
@@ -413,6 +426,20 @@ private fun EditTools(a: EditActions) {
     QuietButton("Split", a.split, a.canSplit, hint = "Split at the playhead (Ctrl+B or S)")
     QuietButton("Duplicate", a.duplicate, a.hasClip, hint = "Duplicate the selected clip (Ctrl+D)")
     a.freeze?.let { QuietButton("Freeze", it, a.canFreeze, hint = "Freeze frame: hold this frame for 3 seconds, the rest moves right") }
+    if (a.autoCaptions != null || a.importCaptions != null) {
+        var open by remember { mutableStateOf(false) }
+        Box {
+            QuietButton("Captions ▾", { open = true }, hint = "Auto captions from speech, or a subtitle file")
+            androidx.compose.material3.DropdownMenu(open, { open = false }) {
+                a.autoCaptions?.let { f -> androidx.compose.material3.DropdownMenuItem(
+                    text = { Column { Text("Auto captions"); Text("Turn what's said into captions", color = Mist, fontSize = 11.sp) } },
+                    onClick = { open = false; f() }) }
+                a.importCaptions?.let { f -> androidx.compose.material3.DropdownMenuItem(
+                    text = { Column { Text("Import subtitles"); Text("An .srt or .vtt file", color = Mist, fontSize = 11.sp) } },
+                    onClick = { open = false; f() }) }
+            }
+        }
+    }
     QuietButton("Delete", a.delete, a.hasClip, hint = "Delete the selected clip (Del; Shift+Del closes the gap)")
 }
 
@@ -520,6 +547,9 @@ private fun Inspector(clip: Clip?, project: Project, editor: com.editforge.core.
             var text by remember(clip.id) { mutableStateOf(clip.text.orEmpty()) }
             OutlinedTextField(text, { text = it; editor.setText(clip.id, it) }, label = { Text("Text") },
                 modifier = Modifier.fillMaxWidth().onFocusChanged { EditorKeys.typing = it.isFocused })
+            val others = project.track(clip.trackId)?.clips?.count { it.id != clip.id && it.style != clip.style } ?: 0
+            if (others > 0) QuietButton("Use this style for the whole track", { editor.setTrackTextStyle(clip.trackId, clip.style) },
+                hint = "Give the other $others clips on this track (e.g. all captions) the same look")
             extra(clip)
         } else {
             if (basics) SpeedAndVolume(clip, editor, hasSound = kind == TrackKind.AUDIO ||
@@ -598,6 +628,10 @@ private fun ExportDialog(project: Project, s: ExportSettings, onChange: (ExportS
                 ExportQuality.entries.forEach { q -> chip(s.quality == q, q.label, "export-q-${q.name}") { onChange(s.copy(quality = q)) } }
             }
             Text(s.quality.hint, color = Mist, fontSize = 12.sp)
+        }
+        if (com.editforge.core.model.Subtitles.cues(project).isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.material3.Checkbox(s.subtitles, { onChange(s.copy(subtitles = it)) }, modifier = Modifier.testTag("export-srt"))
+            Text("Also save the captions as a subtitle file (.srt)", fontSize = 13.sp)
         }
         val mb = s.estimateBytes(project) / 1_000_000.0
         val (w, h) = s.size(project)

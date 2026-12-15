@@ -32,6 +32,8 @@ data class ExportSettings(
     val fps: Int? = null,
     val quality: ExportQuality = ExportQuality.RECOMMENDED,
     val audioOnly: Boolean = false,
+    /** Also writes the text clips as an .srt next to the file. */
+    val subtitles: Boolean = false,
 ) {
     /** The video's width and height (even, the canvas's shape). */
     fun size(p: Project): Pair<Int, Int> {

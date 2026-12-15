@@ -84,11 +84,11 @@ class Editor internal constructor(
 
     fun snapshot(): Project {
         val p = doc.entitiesOf("project")[doc.projectId].orEmpty()
-        val media = doc.entitiesOf("media").filterNot { it.value.bool("deleted") }.map { (id, f) ->
+        val media = doc.entitiesOf("media").filterNot { it.value.bool("deleted") || it.value.str("kind") == null }.map { (id, f) ->
             Media(id, f.str("name") ?: "Media", enumOr(f.str("kind"), MediaKind.VIDEO), f.long("dur") ?: 0,
                 f.long("w")?.toInt() ?: 0, f.long("h")?.toInt() ?: 0, f.str("sha256"), f.long("size") ?: 0, f.str("ext") ?: "bin")
         }
-        val clips = doc.entitiesOf("clip").filterNot { it.value.bool("deleted") }.map { (id, f) ->
+        val clips = doc.entitiesOf("clip").filterNot { it.value.bool("deleted") || it.value.str("track") == null }.map { (id, f) ->
             Clip(id, f.str("track") ?: "", f.str("media"), f.str("name") ?: "Clip", f.long("start") ?: 0,
                 f.long("in") ?: 0, f.long("dur") ?: 0, f.double("speed") ?: 1.0, f.double("volume") ?: 1.0, f.str("text"),
                 chroma = f.long("keyColor")?.let { c ->
@@ -108,7 +108,8 @@ class Editor internal constructor(
                 fadeOutUs = (f.long("afo") ?: 0).coerceAtLeast(0),
             )
         }.groupBy { it.trackId }
-        val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") }.map { (id, f) ->
+        // (An undone creation leaves the entity with its fields cleared: those are skipped.)
+        val tracks = doc.entitiesOf("track").filterNot { it.value.bool("deleted") || it.value.str("kind") == null }.map { (id, f) ->
             Track(id, enumOr(f.str("kind"), TrackKind.VIDEO), f.str("name") ?: "Track", f.double("order") ?: 0.0,
                 f.bool("muted"), f.bool("locked"), clips[id].orEmpty().sortedWith(compareBy({ it.startUs }, { it.id })), f.bool("hidden"))
         }.sortedWith(compareBy({ it.order }, { it.id }))
@@ -391,6 +392,33 @@ class Editor internal constructor(
 
     /** Moves, scales or turns a layer (relative to its default spot, or within its surface when pinned). */
     fun setTextStyle(clipId: String, style: TextStyle) = edit("Text style") { put("clip:$clipId", "style", style.encode()) }
+
+    /** Gives every clip on the text track [trackId] the same look (CapCut's "Apply to all captions"). */
+    fun setTrackTextStyle(trackId: String, style: TextStyle) = edit("Style all on track") {
+        snapshot().track(trackId)?.clips?.forEach { put("clip:${it.id}", "style", style.encode()) }
+    }
+
+    /**
+     * Captions: a new text track ("Captions", "Captions 2"…) with a clip per cue, in one undo step.
+     * Overlapping cues are cut so that each ends where the next starts. Returns the track's id.
+     */
+    fun addCaptions(cues: List<Cue>, style: TextStyle = Subtitles.CAPTION_STYLE, name: String = "Captions"): String = edit("Add captions") {
+        val names = snapshot().tracks.map { it.name }.toSet()
+        val trackName = if (name !in names) name else (2..999).map { "$name $it" }.first { it !in names }
+        val track = newId()
+        val order = (snapshot().tracks.maxOfOrNull { it.order } ?: 0.0) + 1.0
+        put("track:$track", "kind", TrackKind.TEXT.name); put("track:$track", "name", trackName); put("track:$track", "order", order)
+        val sorted = cues.filter { it.endUs > it.startUs && it.text.isNotBlank() }.sortedBy { it.startUs }
+        sorted.forEachIndexed { i, c ->
+            val end = minOf(c.endUs, sorted.getOrNull(i + 1)?.startUs ?: Long.MAX_VALUE)
+            if (end - c.startUs < 50_000) return@forEachIndexed
+            val k = "clip:${newId()}"
+            put(k, "track", track); put(k, "media", null as String?); put(k, "name", c.text.lineSequence().first().take(40))
+            put(k, "start", c.startUs.coerceAtLeast(0)); put(k, "in", 0); put(k, "dur", end - c.startUs)
+            put(k, "speed", 1.0); put(k, "volume", 1.0); put(k, "text", c.text.trim()); put(k, "style", style.encode())
+        }
+        track
+    }
 
     fun setAnimations(clipId: String, a: Animations) = edit("Animation") { put("clip:$clipId", "anim", if (a.isEmpty) null else a.encode()) }
 

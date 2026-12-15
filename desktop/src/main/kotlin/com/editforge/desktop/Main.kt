@@ -119,7 +119,12 @@ fun AppRoot(app: DesktopApp, pickFiles: () -> List<File>, initialProject: String
             fontFor = ::textFont,
             engine = engine, initialClip = initialClip, initialTab = initialTab, noEngine = { FfmpegNotice(app) },
             onImportMedia = { pickFiles().forEach { app.importMedia(id, it) } },
-            onFreezeFrame = { clipId, at -> app.freezeFrame(id, clipId, at) })
+            onFreezeFrame = { clipId, at -> app.freezeFrame(id, clipId, at) },
+            captions = app.captions,
+            onImportCaptions = {
+                pickFiles().firstOrNull { it.extension.lowercase() in setOf("srt", "vtt") }
+                    ?.let { com.editforge.core.model.Subtitles.parse(it.readText()) }
+            })
     }
 }
 
