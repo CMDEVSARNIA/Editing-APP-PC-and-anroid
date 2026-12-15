@@ -97,8 +97,20 @@ class CatchUpTest {
             assertTrue(engine.problem.value.toString(), !rejected())
             engine.play(p, 1_000_000); settle(); engine.pause(); settle()
             assertTrue(engine.problem.value.toString(), !rejected())
-            val warnings = org.robolectric.shadows.ShadowLog.getLogs().filter { it.msg?.contains("single input video graph") == true }
-            assertTrue("preview runs on a single-input graph", warnings.isEmpty())
+            // The full preview must be on the multi-input graph. Once the fake GL fails it, the engine falls
+            // back to the main track on the one-input graph, which logs the warning for its audio lanes: fine.
+            val logs = org.robolectric.shadows.ShadowLog.getLogs()
+            val firstFailure = logs.indexOfFirst { it.msg == "Preview failed" }.let { if (it < 0) logs.size else it }
+            val early = logs.take(firstFailure).filter { it.msg?.contains("single input video graph") == true }
+            assertTrue("full preview runs on a single-input graph", early.isEmpty())
+            if (firstFailure < logs.size) {
+                // Robolectric's GL fails the retry too, so it ends on "Preview stopped" with a report of
+                // the main-track attempt; on a phone the retry plays.
+                val tried = engine.problem.value?.startsWith("Full preview failed") == true ||
+                    engine.report.value?.contains("main track only") == true
+                assertTrue("a failed full preview falls back to the main track: ${engine.problem.value}", tried)
+                assertTrue("and leaves a report to share", engine.report.value?.contains("graph") == true)
+            }
             assertTrue("crashed: ${crashes.joinToString { it.stackTraceToString().take(1500) }}", crashes.isEmpty())
         } finally {
             Thread.setDefaultUncaughtExceptionHandler(before)

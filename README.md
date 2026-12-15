@@ -234,7 +234,12 @@ UI at phone size, the same composables the APK runs).
 - **Phone preview of several layers was broken before 0.10.** Media3's preview player takes one
   video input unless told otherwise, and only logs a warning when given more; text, overlays and the
   canvas fill are each their own input, so their preview failed (export, a different Media3 path,
-  was fine). 0.10 gives the player the multi-input graph that export uses.
+  was fine). 0.10 gave the player the multi-input graph that export uses.
+- **The phone preview didn't play on 0.10.0 (reported from a real phone; cause not yet known).**
+  0.10.1 keeps the one-input player for projects with a single picture track (what 0.9 previewed
+  with) and uses the multi-input one only when there are layers. If the full preview fails, the phone
+  falls back to the main track alone, says so in the viewer, and offers a report to share with the
+  device, the error chain and what was being played; export is unaffected either way.
 - **The Windows viewer is still one FFmpeg run per frame** (about 45 ms to start plus decoding from
   the last keyframe, so 130–270 ms per still). Dragging and sliders are live because they move a
   cut-out, but scrubbing is still limited by this. A decoder that stays open is the next big speed-up.

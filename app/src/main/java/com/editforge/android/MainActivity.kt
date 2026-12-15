@@ -113,6 +113,11 @@ class MainActivity : ComponentActivity() {
         }
         var crash by remember { mutableStateOf(app.takeLastCrash()) }
         crash?.let { report -> CrashReport(report) { crash = null } }
+        val previewReport by app.engine.report.collectAsState()
+        previewReport?.let { report ->
+            CrashReport(report, "The preview hit a problem", "EditForge preview report",
+                "Your edit is safe and export is unaffected. Sharing this shows exactly what the phone refused.") { app.engine.dismissReport() }
+        }
         val id = open
         if (id == null) {
             HomeScreen(app.workspace, app.hub, logo, onOpen = { open = it }) { ConnectCard(app) }
@@ -146,12 +151,18 @@ class MainActivity : ComponentActivity() {
 
     /** After a crash: what happened, and a way to send it (that's what lets it be fixed). */
     @Composable
-    private fun CrashReport(report: String, onClose: () -> Unit) = androidx.compose.material3.AlertDialog(
+    private fun CrashReport(
+        report: String,
+        title: String = "EditForge closed unexpectedly last time",
+        subject: String = "EditForge crash report",
+        note: String = "Sharing this report shows exactly where it went wrong.",
+        onClose: () -> Unit,
+    ) = androidx.compose.material3.AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("EditForge closed unexpectedly last time") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Sharing this report shows exactly where it went wrong.", color = Mist, fontSize = 13.sp)
+                Text(note, color = Mist, fontSize = 13.sp)
                 Text(report.lines().take(18).joinToString("\n"), fontSize = 10.sp, color = Mist,
                     modifier = Modifier.fillMaxWidth().background(NightCard, RoundedCornerShape(8.dp)).padding(8.dp)
                         .height(220.dp).verticalScroll(rememberScrollState()))
@@ -160,7 +171,7 @@ class MainActivity : ComponentActivity() {
         confirmButton = {
             TextButton(onClick = {
                 val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
-                    .putExtra(android.content.Intent.EXTRA_SUBJECT, "EditForge crash report").putExtra(android.content.Intent.EXTRA_TEXT, report)
+                    .putExtra(android.content.Intent.EXTRA_SUBJECT, subject).putExtra(android.content.Intent.EXTRA_TEXT, report)
                 runCatching { startActivity(android.content.Intent.createChooser(send, "Share crash report")) }
                 onClose()
             }) { Text("Share report", color = EmberTop) }

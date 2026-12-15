@@ -468,11 +468,12 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
      * the whole project length; the background last. Of two clips in a dissolve, whichever is drawn on
      * top fades (the incoming one in, or the outgoing one out), so the mix is the same either way.
      */
-    private fun videoSequences(p: Project, outW: Int, outH: Int): List<EditedMediaItemSequence> {
-        val byTrack = RenderPlan.visualLayers(p).groupBy { it.track.id }
+    private fun videoSequences(p: Project, outW: Int, outH: Int, simple: Boolean = false): List<EditedMediaItemSequence> {
+        // Simple: the main track alone, as plain cuts in one sequence (the fallback preview).
+        val byTrack = RenderPlan.visualLayers(p).filter { !simple || it.track.id == p.mainTrack?.id }.groupBy { it.track.id }
         val tracks = p.tracks.filter { it.id in byTrack }
-        val spans = Transitions.spans(p)
-        val background = backgroundSequence(p, outW, outH)
+        val spans = if (simple) emptyMap() else Transitions.spans(p)
+        val background = if (simple) null else backgroundSequence(p, outW, outH)
         return tracks.asReversed().flatMapIndexed { i, track ->
             val layers = byTrack[track.id].orEmpty()
             val trackSpans = layers.map { spans[it.clip.id] ?: ClipSpan.plain(it.clip) }
@@ -544,9 +545,9 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     }
 
     @androidx.annotation.VisibleForTesting
-    internal fun composition(p: Project, width: Int, height: Int): Composition? {
-        var visual = videoSequences(p, width, height)
-        val text = textSequences(p, width, height)
+    internal fun composition(p: Project, width: Int, height: Int, simple: Boolean = false): Composition? {
+        var visual = videoSequences(p, width, height, simple)
+        val text = if (simple) emptyList() else textSequences(p, width, height)
         // Text only: put it on black, like Windows.
         if (visual.isEmpty() && text.isNotEmpty()) visual = listOf(EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
             .addItem(bottomGap(p, 0, p.durationUs, width, height)).build())
@@ -557,22 +558,63 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
 
     // ---- Preview -------------------------------------------------------------------------------
 
-    // Text, overlays, the canvas fill and transition lanes are each their own video sequence. The
-    // player's default graph takes one video input and fails on a second (it only logs a warning when
-    // the composition is set), so preview needs the multi-input graph that export already uses.
-    private fun player(): CompositionPlayer = player ?: CompositionPlayer.Builder(context)
-        .setVideoGraphFactory(androidx.media3.effect.MultipleInputVideoGraph.Factory())
-        .build().also { p ->
-        p.addListener(object : Player.Listener {
-            override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) pause() }
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                android.util.Log.e("EditForge", "Preview failed", error)
-                _problem.value = "Preview stopped: ${error.message ?: error.errorCodeName}"
-                _playing.value = false; ticker?.cancel()
-                loadedKey = null // try again on the next change
-            }
-        })
-        player = p
+    /** Whether the current player composites several video inputs. */
+    private var playerMulti = false
+
+    /**
+     * The preview player. Text, overlays, the canvas fill and transition lanes are each their own
+     * video sequence; the player's default graph takes one video input and fails on a second (it only
+     * logs a warning), so a project with several gets the multi-input graph that export uses. A
+     * project with one keeps the default, which is what 0.9 previewed with.
+     */
+    private fun player(multi: Boolean): CompositionPlayer {
+        player?.let { if (playerMulti == multi) return it; it.release(); player = null }
+        val b = CompositionPlayer.Builder(context)
+        if (multi) b.setVideoGraphFactory(androidx.media3.effect.MultipleInputVideoGraph.Factory())
+        return b.build().also { p ->
+            p.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) pause() }
+                override fun onPlayerError(error: androidx.media3.common.PlaybackException) = failed(error)
+            })
+            surface?.let { p.setVideoSurfaceView(it) }
+            player = p
+            playerMulti = multi
+        }
+    }
+
+    /** What the preview is showing: everything, or (after the full preview failed) the main track only. */
+    private var simpleFor: Any? = null
+    private var shown: Project? = null
+    private var shownSummary = ""
+
+    private val _report = MutableStateFlow<String?>(null)
+    /** A full account of the last preview failure (device, error chain, what was being played), to share. */
+    val report: StateFlow<String?> = _report
+    fun dismissReport() { _report.value = null }
+
+    private fun failed(error: Throwable) {
+        android.util.Log.e("EditForge", "Preview failed", error)
+        _playing.value = false; ticker?.cancel()
+        val root = generateSequence(error) { it.cause }.last()
+        val why = "${root.javaClass.simpleName}${root.message?.let { ": $it" } ?: ""}"
+        _report.value = describe(error)
+        val p = shown
+        val key = (loadedKey as? Pair<*, *>)?.first
+        loadedKey = null // try again on the next change
+        if (p != null && simpleFor == null && key != null) {
+            // Fall back to the main track alone on the one-input player, so there's still something to see.
+            simpleFor = key
+            _problem.value = "Full preview failed ($why). Showing the main track only; export still has everything."
+            main.post { load(p, _position.value) }
+        } else {
+            _problem.value = "Preview stopped: $why"
+        }
+    }
+
+    private fun describe(error: Throwable): String {
+        val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()
+        return "EditForge $version preview · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}\n" +
+            "${java.util.Date()} · ${if (playerMulti) "multi-input" else "single-input"} graph\n$shownSummary\n\n" + error.stackTraceToString()
     }
 
     private fun previewSize(p: Project): Pair<Int, Int> {
@@ -588,14 +630,21 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         // Media3 checks a composition when it's set and throws on anything it dislikes; that must
         // become a message in the viewer, never a crash of the whole app.
         return try {
-            val c = composition(p, w, h) ?: run { loadedKey = null; _problem.value = null; return false }
-            player().apply { setComposition(c, atUs / 1000); prepare() }
+            val simple = simpleFor == key.first
+            if (!simple) simpleFor = null
+            val c = composition(p, w, h, simple) ?: run { loadedKey = null; _problem.value = null; return false }
+            val videoInputs = c.sequences.count { C.TRACK_TYPE_VIDEO in it.trackTypes }
+            shown = p
+            shownSummary = "${if (simple) "main track only · " else ""}${c.sequences.size} sequences, $videoInputs with pictures: " +
+                c.sequences.joinToString(" | ") { sq -> sq.editedMediaItems.joinToString(",") { it.durationUs.div(1000).toString() + "ms" } }
+            player(multi = videoInputs > 1).apply { setComposition(c, atUs / 1000); prepare() }
             loadedKey = key
-            _problem.value = null
+            if (!simple) _problem.value = null
             true
         } catch (e: Exception) {
             android.util.Log.e("EditForge", "Couldn't build the preview", e)
             loadedKey = null
+            _report.value = describe(e)
             _problem.value = "Preview can't show this yet: ${e.message ?: e.javaClass.simpleName}"
             false
         }
@@ -641,7 +690,7 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
 
     internal fun attach(v: SurfaceView) {
         surface = v
-        player().setVideoSurfaceView(v)
+        player?.setVideoSurfaceView(v) // a player made later picks up [surface] itself
     }
 
     /**
