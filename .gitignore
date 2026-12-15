@@ -9,3 +9,5 @@ build/
 *.apk
 *.aab
 /desktop/appResources/
+tools/shadercheck/*.png
+tools/shadercheck/cases.json

@@ -61,7 +61,7 @@ UI at phone size, the same composables the APK runs).
 - **Clips show what's in them (Windows):** video and picture clips show a filmstrip of their frames
   (with the trim taken into account), and sound clips a waveform that follows their volume. They're
   made once per file in the background, so a clip may be plain for a moment after import.
-- **Transitions (Windows):** Dissolve, Dip to black and Slide on the cut between two touching clips
+- **Transitions (Windows and phone):** Dissolve, Dip to black and Slide on the cut between two touching clips
   on a picture track. Every such cut has a small marker on the timeline: click it to open the
   Transition panel (kind, duration 0.1–3 s, Remove, Apply to all cuts on the track). The left panel's
   **Transitions** tab, or **Ctrl+T** (a dissolve), puts one on the selected cut or the cut nearest the
@@ -69,13 +69,17 @@ UI at phone size, the same composables the APK runs).
   so nothing on the timeline moves. Where a clip has no footage past the cut, its first or last frame
   is held for the overlap. The sound cross-fades over the same time. Splitting a clip keeps its
   transition on the right-hand piece. Preview, scrubbing and export all show it (same FFmpeg graph).
+  On the phone, tap the marker on a cut to open the same panel. The phone plays one clip at a time
+  per Media3 sequence, so clips that overlap in a transition go on separate lanes (`Transitions.lanes`);
+  of the two, whichever is drawn on top does the fade, which gives the same mix.
 - **Export choices (Windows):** Export opens a panel: video (MP4) or sound only (M4A), resolution
   (480p, 720p, 1080p, 2K, 4K, or the project's own), frame rate, and quality (Smaller file,
   Recommended, Best), with the size and roughly how big the file will be. The phone still exports
   straight away at the project's settings.
-- **Sound fades (Windows):** Fade in and Fade out sliders on any clip with sound (up to half the clip,
+- **Sound fades (Windows and phone):** Fade in and Fade out sliders on any clip with sound (up to half the clip,
   10 s), drawn as wedges on the clip. A split keeps the fade in on the left piece and the fade out on
-  the right one. The phone ignores them for now.
+  the right one. On the phone a small audio processor applies the same ramps (and the transitions'
+  cross-fades), counting time from where Media3 says playback starts in the clip.
 - **Freeze frame (Windows):** **Freeze** holds the frame under the playhead for 3 seconds: the clip
   is cut there, a still is put in, and the rest moves right. The still keeps the clip's look, place
   and fill (not its motion) and is saved in the media bin as a picture. One undo step.
@@ -156,7 +160,7 @@ UI at phone size, the same composables the APK runs).
   fade, vignette and sharpen.
 - **Effects:** mirror, pixelate, blur, RGB split and film grain, each with an amount. Effects keep
   transparency, so they work on keyed green-screen layers.
-- **Moving effects and the Effects track (Windows):** the six most-used moving effects in short-form
+- **Moving effects and the Effects track (Windows and phone):** the six most-used moving effects in short-form
   editors: **Shake** (handheld camera shake), **Zoom pulse** (a punch-in about every ¾ s),
   **Flash** (a white flash every second), **Glitch** (bursts of jitter and colour tearing), **VHS**
   (soft, washed-out tape with colour bleed, scanlines and noise) and **Old film** (sepia, flicker,
@@ -165,7 +169,13 @@ UI at phone size, the same composables the APK runs).
   playhead for 3 s, and it changes everything beneath it (footage, overlays, pictures; not text or
   captions, which stay readable). Drag or trim it like any clip; an Effects-track clip can also
   carry filters and colour adjustments, like CapCut's adjustment layer. Effects run on the clip's own
-  clock, so a shake or pulse looks the same wherever the clip sits.
+  clock, so a shake or pulse looks the same wherever the clip sits. **+ Effect ▾** in the tool row
+  does the same as the bin's tab (on the phone it's the only way in). The numbers behind every effect
+  live in one place (`core/…/Motion.kt`): Windows turns them into FFmpeg filters, the phone into small
+  GL shaders. The shaders were checked by rendering them in WebGL and comparing with FFmpeg's output
+  for the same frame: within 0.3–2.3 levels (of 255) on average for shake, flash, old film, glitch,
+  VHS, and the same grain spread. Zoom pulse differs by about 4 levels because FFmpeg's `zoompan`
+  snaps its window to whole pixels, so on Windows it steps slightly where the phone zooms smoothly.
 - **How both apps get the same colours:** the filter and colour sliders are one function in shared
   code that becomes a 33×33×33 colour lookup table; Windows gives it to FFmpeg's `lut3d`, Android to
   Media3's `SingleColorLut`. The Windows tests check rendered pixels against that function. Spatial
@@ -214,12 +224,17 @@ UI at phone size, the same composables the APK runs).
 
 ### Not yet (be aware)
 
-- **Android is paused.** New work goes to Windows first. The phone app still builds and its tests
-  still run (it shares the editor screens with Windows). The viewer handles show on the phone too,
-  but while dragging only the outline moves (no live cut-out there), and the layer jumps to its new
-  place when the frame updates. No new phone features until Windows is in good shape. **The phone
-  plays plain cuts:** transitions, moving effects and Effects-track clips made on Windows sync to it
-  but aren't drawn or exported there yet, and the phone doesn't offer them.
+- **The phone caught up in 0.10, but none of it has run on a phone yet.** Transitions, moving
+  effects, the Effects track and sound fades now build into the phone's Media3 preview and export,
+  and the shaders match FFmpeg in WebGL, but the build machine has no Android GPU: a real phone is the
+  first place they run. Held frames (a transition where a clip has no footage to spare) are read
+  with MediaMetadataRetriever when the preview is built, so the first build after adding one can
+  take a moment. The viewer handles show on the phone too, but while dragging only the outline moves
+  (no live cut-out there). Export choices, freeze frame and captions are still Windows-only.
+- **Phone preview of several layers was broken before 0.10.** Media3's preview player takes one
+  video input unless told otherwise, and only logs a warning when given more; text, overlays and the
+  canvas fill are each their own input, so their preview failed (export, a different Media3 path,
+  was fine). 0.10 gives the player the multi-input graph that export uses.
 - **The Windows viewer is still one FFmpeg run per frame** (about 45 ms to start plus decoding from
   the last keyframe, so 130–270 ms per still). Dragging and sliders are live because they move a
   cut-out, but scrubbing is still limited by this. A decoder that stays open is the next big speed-up.

@@ -80,6 +80,22 @@ object Transitions {
         return next(p, c)?.let { t to it }
     }
 
+    /**
+     * For players that play one clip at a time per lane (the phone's Media3 sequences): spreads [spans]
+     * over as few lanes as needed so no two in a lane overlap. Clips that cross-fade or slide play at
+     * once, so they land in different lanes. Each span goes in the lowest free lane; returns clip id → lane.
+     */
+    fun lanes(spans: Collection<ClipSpan>, toleranceUs: Long = 1_000): Map<String, Int> {
+        val ends = mutableListOf<Long>()
+        val out = HashMap<String, Int>()
+        for (s in spans.sortedWith(compareBy({ it.startUs }, { it.endUs }))) {
+            val lane = ends.indexOfFirst { it <= s.startUs + toleranceUs }.takeIf { it >= 0 } ?: ends.size.also { ends += 0L }
+            ends[lane] = s.endUs
+            out[s.clip.id] = lane
+        }
+        return out
+    }
+
     /** Every clip's span (see [ClipSpan]), by clip id. Clips without transitions play as they are. */
     fun spans(p: Project): Map<String, ClipSpan> {
         val out = HashMap<String, ClipSpan>()

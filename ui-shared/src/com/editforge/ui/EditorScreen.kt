@@ -208,6 +208,7 @@ fun EditorScreen(
         freeze = onFreezeFrame?.let { f -> { freezable(project, clip, playheadNow())?.let { c -> f(c.id, playheadNow())?.let { selected = it } } } },
         canFreeze = freezable(project, clip, playheadState.longValue) != null,
         autoCaptions = captions?.let { { captionsOpen = true } },
+        addEffect = if (engine?.movingEffects == true) { k -> selected = editor.addEffect(k, playheadNow()); selectedCutId = null } else null,
         importCaptions = onImportCaptions?.let { f -> { f()?.takeIf { it.isNotEmpty() }?.let { cues -> editor.addCaptions(cues); selected = null } } },
         togglePlay = engine?.let { togglePlay },
         playing = playing,
@@ -391,6 +392,8 @@ private class EditActions(
     val export: (() -> Unit)?, val togglePlay: (() -> Unit)?, val playing: Boolean,
     val freeze: (() -> Unit)? = null, val canFreeze: Boolean = false,
     val autoCaptions: (() -> Unit)? = null, val importCaptions: (() -> Unit)? = null,
+    /** Puts a moving effect on an Effects track at the playhead. */
+    val addEffect: ((com.editforge.core.model.EffectKind) -> Unit)? = null,
 )
 
 @Composable
@@ -438,6 +441,19 @@ private fun EditTools(a: EditActions) {
                 a.importCaptions?.let { f -> androidx.compose.material3.DropdownMenuItem(
                     text = { Column { Text("Import subtitles"); Text("An .srt or .vtt file", color = Mist, fontSize = 11.sp) } },
                     onClick = { open = false; f() }) }
+            }
+        }
+    }
+    a.addEffect?.let { add ->
+        var open by remember { mutableStateOf(false) }
+        Box {
+            QuietButton("+ Effect ▾", { open = true }, hint = "A moving effect over everything below it, at the playhead for 3 s")
+            androidx.compose.material3.DropdownMenu(open, { open = false }) {
+                com.editforge.core.model.EffectKind.entries.filter { it.moving }.forEach { k ->
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Column { Text(k.label); Text(k.hint, color = Mist, fontSize = 11.sp) } },
+                        onClick = { open = false; add(k) }, modifier = Modifier.testTag("add-fx-${k.name}"))
+                }
             }
         }
     }

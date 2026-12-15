@@ -43,6 +43,8 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.editforge.core.media.MediaStore
 import com.editforge.core.model.Clip
+import com.editforge.core.model.ClipSpan
+import com.editforge.core.model.Transitions
 import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.Media
 import com.editforge.core.model.BackgroundKind
@@ -73,10 +75,14 @@ import kotlin.math.roundToInt
  * are built from the same [Composition], so what plays is what exports.
  *
  * How a project maps to a Composition:
- * - Each visual track is its own video sequence, top track first (Media3's compositor draws the
- *   first sequence on top), padded with transparent frames so lower tracks show through. Every
- *   item is fitted to the canvas, or framed by camera tracking, and keyed if chroma key is on.
- * - Each unmuted track with sound becomes its own audio sequence, mixed together.
+ * - Each visual track is one video sequence per lane, top track first (Media3's compositor draws the
+ *   first sequence on top), padded with transparent frames so lower tracks show through. A sequence
+ *   plays one clip at a time, so clips that cross-fade or slide (and so play at once) go in
+ *   different lanes ([Transitions.lanes]). Every item is fitted to the canvas, or framed by camera
+ *   tracking, and keyed if chroma key is on; then its transitions, then the Effects-track clips
+ *   over that time, so they change every picture layer but not the text above.
+ * - Each unmuted track with sound becomes its own audio sequence(s), mixed together, with the
+ *   transitions' cross-fades and the clips' fades ([GainProcessor]).
  * - Text clips are layers too (pictures of the text placed by [CornerPinEffect]), in preview and export.
  *
  * All calls happen on the main thread (Compose effects and click handlers), which is also the
@@ -95,6 +101,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     override val position: StateFlow<Long> = _position
     override val export: StateFlow<ExportState?> = _export
     override val drawsText = true
+    override val transitions = true
+    override val movingEffects = true
 
     private var player: CompositionPlayer? = null
     private var loadedKey: Any? = null
@@ -219,14 +227,14 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         val cam = clip.camera?.takeIf { m.kind == MediaKind.VIDEO && m.width > 0 && m.height > 0 }
         // The look runs on the picture itself (Windows: at its fitted/placed size); for camera clips on
         // the framed result, as on Windows, so a zoomed-in camera doesn't magnify blur or grain.
-        if (cam == null) fx += lookEffects(clip.look)
+        if (cam == null) fx += lookEffects(clip.look, clip.startUs)
         if (clip.opacityAnimated || clip.opacity < 0.999) fx += OpacityEffect(clip)
         fx += when {
             cam != null -> CameraEffect(clip, cam, m, outW, outH)
             clip.placed -> CornerPinEffect(p, clip, outW, outH)
             else -> Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT)
         }
-        if (cam != null) fx += lookEffects(clip.look)
+        if (cam != null) fx += lookEffects(clip.look, clip.startUs)
         return fx
     }
 
@@ -315,11 +323,99 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         return f
     }
 
-    private fun gap(lengthUs: Long, fps: Int, outW: Int, outH: Int, bottom: Boolean) =
+    private fun gap(lengthUs: Long, fps: Int, outW: Int, outH: Int, bottom: Boolean, extra: List<Effect> = emptyList()) =
         EditedMediaItem.Builder(MediaItem.Builder().setUri(if (bottom) blackFrame else clearFrame).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
             .setDurationUs(lengthUs).setFrameRate(fps)
-            .setEffects(Effects(emptyList(), listOf(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT))))
+            .setEffects(Effects(emptyList(), listOf(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT)) + extra))
             .build()
+
+    /**
+     * The Effects-track clips that overlap timeline [fromUs, toUs), as effects for a canvas-sized
+     * layer: each clip's look, on only for its own time, its moving effects on its own clock.
+     */
+    private fun overEffects(p: Project, fromUs: Long, toUs: Long): List<Effect> =
+        RenderPlan.effectClips(p).filter { it.endUs > fromUs && it.startUs < toUs }
+            .flatMap { lookEffects(it.look, clockUs = it.startUs, gate = it.startUs until it.endUs) }
+
+    /** A black gap at the bottom of the picture, with the Effects track over it (a flash over black still flashes). */
+    private fun bottomGap(p: Project, fromUs: Long, toUs: Long, outW: Int, outH: Int) =
+        gap(toUs - fromUs, p.canvas.fps, outW, outH, bottom = true, extra = overEffects(p, fromUs, toUs))
+
+    /** One item of a lane, at timeline [startUs, endUs). */
+    private class Piece(val startUs: Long, val endUs: Long, val item: EditedMediaItem)
+
+    /** A lane's pieces in order, with gaps (black at the bottom of the picture, else see-through) between and after. */
+    private fun laneSequence(p: Project, pieces: List<Piece>, outW: Int, outH: Int, bottom: Boolean): EditedMediaItemSequence? {
+        if (pieces.isEmpty()) return null
+        val items = mutableListOf<EditedMediaItem>()
+        var at = 0L
+        fun fill(to: Long) {
+            if (to - at < 1_000) return
+            items += if (bottom) bottomGap(p, at, to, outW, outH) else gap(to - at, p.canvas.fps, outW, outH, bottom = false)
+        }
+        for (pc in pieces.sortedBy { it.startUs }) {
+            if (pc.endUs - maxOf(pc.startUs, at) < 1_000) continue
+            fill(pc.startUs)
+            items += pc.item
+            at = maxOf(at, pc.endUs)
+        }
+        fill(p.durationUs)
+        return EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
+    }
+
+    /** A video clip's frame at source time [sourceUs], as a picture for held frames (cached); null if it can't be read. */
+    private fun heldFrame(m: Media, file: File, sourceUs: Long): File? {
+        val out = File(context.cacheDir, "hold-${m.sha256 ?: m.id}-$sourceUs.png")
+        if (out.isFile) return out
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(file.absolutePath)
+            val s = minOf(1f, 1920f / maxOf(m.width, m.height, 1))
+            val w = (m.width * s).roundToInt().coerceAtLeast(2); val h = (m.height * s).roundToInt().coerceAtLeast(2)
+            val bmp = frameAt(r, sourceUs.coerceIn(0, maxOf(0, m.durationUs - 1)), w, h) ?: return null
+            out.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            bmp.recycle()
+            out
+        } catch (e: Exception) {
+            android.util.Log.w("EditForge", "couldn't read a frame to hold", e)
+            null
+        } finally {
+            r.release()
+        }
+    }
+
+    /**
+     * A visual clip as it plays with its transitions ([sp]): its first frame held before its footage
+     * where the source has none to spare, the footage (run on past the clip's own ends), its last frame
+     * held after. Every piece gets the clip's look and placement, then [after] (its transitions and the
+     * Effects track over it).
+     */
+    private fun visualPieces(p: Project, sp: ClipSpan, m: Media, file: File, outW: Int, outH: Int, after: (Long, Long) -> List<Effect>): List<Piece> {
+        val clip = sp.clip
+        val fps = p.canvas.fps
+        fun effects(from: Long, to: Long) = look(p, clip, m, outW, outH) + after(from, to)
+        fun still(uri: Uri, from: Long, to: Long) = Piece(from, to, still(uri, to - from, fps, effects(from, to)))
+        if (m.kind == MediaKind.IMAGE) return listOf(still(Uri.fromFile(file), sp.startUs, sp.endUs))
+        val realStart = sp.startUs + sp.headHoldUs
+        val realEnd = sp.endUs - sp.tailHoldUs
+        val srcStart = sp.inUs
+        val srcEnd = sp.inUs + ((realEnd - realStart) * clip.speed).toLong()
+        val out = mutableListOf<Piece>()
+        if (sp.headHoldUs >= 1_000) heldFrame(m, file, srcStart)?.let { out += still(Uri.fromFile(it), sp.startUs, realStart) }
+        if (realEnd - realStart >= 1_000) {
+            val item = MediaItem.Builder().setUri(Uri.fromFile(file)).setClippingConfiguration(
+                MediaItem.ClippingConfiguration.Builder().setStartPositionUs(srcStart).setEndPositionUs(srcEnd).build(),
+            ).build()
+            out += Piece(realStart, realEnd, EditedMediaItem.Builder(item)
+                .setDurationUs(maxOf(m.durationUs, srcEnd, 1))
+                .setRemoveAudio(true)
+                .setSpeed(speedOf(clip.speed))
+                .setEffects(Effects(emptyList(), effects(realStart, realEnd)))
+                .build())
+        }
+        if (sp.tailHoldUs >= 1_000) heldFrame(m, file, (srcEnd - 1_000_000L / fps).coerceAtLeast(srcStart))?.let { out += still(Uri.fromFile(it), realEnd, sp.endUs) }
+        return out
+    }
 
     /**
      * The canvas fill behind main-track clips, as its own sequence under everything: a colour, the
@@ -342,8 +438,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
             val piece: EditedMediaItem = when (bg.kind) {
                 BackgroundKind.NONE -> null
                 BackgroundKind.COLOR -> still(solid("editforge-bg-%06x.png".format(bg.color), Color.rgb(bg.color shr 16 and 255, bg.color shr 8 and 255, bg.color and 255)), len, fps,
-                    listOf(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT)))
-                BackgroundKind.IMAGE -> p.media.firstOrNull { it.id == bg.mediaId }?.let(::fileOf)?.let { f -> still(Uri.fromFile(f), len, fps, listOf(cover)) }
+                    listOf(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT)) + overEffects(p, start, l.clip.endUs))
+                BackgroundKind.IMAGE -> p.media.firstOrNull { it.id == bg.mediaId }?.let(::fileOf)?.let { f -> still(Uri.fromFile(f), len, fps, listOf(cover) + overEffects(p, start, l.clip.endUs)) }
                 BackgroundKind.BLUR -> {
                     val m = l.media; val f = m?.let(::fileOf)
                     if (m == null || f == null) null else item(p, l.clip, m, f, start, l.clip.endUs, fps, audio = false, video = listOf(
@@ -351,15 +447,15 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
                     ) + colorOnly(l.clip.look) + listOf(
                         GaussianBlur(bg.sigma.toFloat()),
                         Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_STRETCH_TO_FIT),
-                    ))
+                    ) + overEffects(p, start, l.clip.endUs))
                 }
             } ?: continue
-            if (start - at >= 1_000) items += gap(start - at, fps, outW, outH, bottom = true)
+            if (start - at >= 1_000) items += bottomGap(p, at, start, outW, outH)
             items += piece
             at = l.clip.endUs
         }
         if (items.isEmpty()) return null
-        if (p.durationUs - at >= 1_000) items += gap(p.durationUs - at, fps, outW, outH, bottom = true)
+        if (p.durationUs - at >= 1_000) items += bottomGap(p, at, p.durationUs, outW, outH)
         return EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
     }
 
@@ -367,55 +463,93 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         EditedMediaItem.Builder(MediaItem.Builder().setUri(uri).setImageDurationMs((lengthUs / 1000).coerceAtLeast(1)).build())
             .setDurationUs(lengthUs).setFrameRate(fps).setEffects(Effects(emptyList(), effects)).build()
 
-    /** One sequence per visual track, top track first, each running the whole project length; the background last. */
+    /**
+     * The visual tracks, top track first and each track's lanes top lane first, each sequence running
+     * the whole project length; the background last. Of two clips in a dissolve, whichever is drawn on
+     * top fades (the incoming one in, or the outgoing one out), so the mix is the same either way.
+     */
     private fun videoSequences(p: Project, outW: Int, outH: Int): List<EditedMediaItemSequence> {
         val byTrack = RenderPlan.visualLayers(p).groupBy { it.track.id }
         val tracks = p.tracks.filter { it.id in byTrack }
-        val total = p.durationUs
+        val spans = Transitions.spans(p)
         val background = backgroundSequence(p, outW, outH)
-        return tracks.asReversed().mapIndexedNotNull { i, track ->
-            val bottom = i == tracks.size - 1 && background == null
-            val items = mutableListOf<EditedMediaItem>()
-            var at = 0L
-            for (l in byTrack[track.id].orEmpty().sortedBy { it.clip.startUs }) {
-                val start = maxOf(l.clip.startUs, at)
-                if (l.clip.endUs - start < 1_000) continue
-                val m = l.media; val f = m?.let(::fileOf)
-                if (m == null || f == null) continue // not on this phone yet: shows as a gap
-                if (start - at >= 1_000) items += gap(start - at, p.canvas.fps, outW, outH, bottom)
-                items += item(p, l.clip, m, f, start, l.clip.endUs, p.canvas.fps, audio = false, outW = outW, outH = outH)
-                at = l.clip.endUs
+        return tracks.asReversed().flatMapIndexed { i, track ->
+            val layers = byTrack[track.id].orEmpty()
+            val trackSpans = layers.map { spans[it.clip.id] ?: ClipSpan.plain(it.clip) }
+            val lane = Transitions.lanes(trackSpans)
+            // Who's on top in each cross-fade.
+            val fadesIn = HashSet<String>(); val fadesOut = HashSet<String>()
+            for (l in layers) {
+                val next = Transitions.active(p, l.clip)?.second ?: continue
+                if ((lane[next.id] ?: 0) > (lane[l.clip.id] ?: 0)) fadesIn += next.id else fadesOut += l.clip.id
             }
-            if (items.isEmpty()) return@mapIndexedNotNull null
-            if (total - at >= 1_000) items += gap(total - at, p.canvas.fps, outW, outH, bottom)
-            EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO)).addItems(items).build()
+            val pieces = layers.zip(trackSpans).flatMap { (l, sp) ->
+                val m = l.media; val f = m?.let(::fileOf)
+                if (m == null || f == null) return@flatMap emptyList() // not on this phone yet: shows as a gap
+                val transition = transitionEffect(sp, fadeIn = l.clip.id in fadesIn, fadeOut = l.clip.id in fadesOut)
+                visualPieces(p, sp, m, f, outW, outH) { from, to -> listOfNotNull(transition) + overEffects(p, from, to) }
+                    .map { (lane[l.clip.id] ?: 0) to it }
+            }
+            val lanes = (pieces.maxOfOrNull { it.first } ?: -1) downTo 0
+            lanes.mapNotNull { n ->
+                val bottom = i == tracks.size - 1 && n == 0 && background == null
+                laneSequence(p, pieces.filter { it.first == n }.map { it.second }, outW, outH, bottom)
+            }
         } + listOfNotNull(background)
     }
 
-    private fun audioSequences(p: Project): List<EditedMediaItemSequence> =
-        RenderPlan.audioLayers(p).groupBy { it.track.id }.values.mapNotNull { layers ->
-            val b = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
-            var at = 0L
-            var any = false
-            for (l in layers.sortedBy { it.clip.startUs }) {
-                val m = l.media ?: continue
-                val f = fileOf(m) ?: continue
-                val start = maxOf(l.clip.startUs, at)
-                if (l.clip.endUs - start < 1_000) continue
-                if (start > at) b.addGap(start - at)
-                b.addItem(item(p, l.clip, m, f, start, l.clip.endUs, p.canvas.fps, audio = true))
-                at = l.clip.endUs
-                any = true
+    /**
+     * Sound, one sequence per lane of each track: each clip's real footage (held frames are silent, as
+     * on Windows), at its volume, with the cross-fades of its transitions and its own fades.
+     */
+    private fun audioSequences(p: Project): List<EditedMediaItemSequence> {
+        val spans = Transitions.spans(p)
+        return RenderPlan.audioLayers(p).groupBy { it.track.id }.values.flatMap { layers ->
+            // Where each clip's real sound plays.
+            val real = layers.associate { l ->
+                val sp = spans[l.clip.id] ?: ClipSpan.plain(l.clip)
+                l.clip.id to (sp to sp.copy(startUs = sp.startUs + sp.headHoldUs, endUs = sp.endUs - sp.tailHoldUs))
             }
-            if (any) b.build() else null
+            val lane = Transitions.lanes(real.values.map { it.second })
+            val count = (lane.values.maxOrNull() ?: -1) + 1
+            (0 until count).mapNotNull { n ->
+                val b = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
+                var at = 0L
+                var any = false
+                for (l in layers.filter { lane[it.clip.id] == n }.sortedBy { real[it.clip.id]!!.second.startUs }) {
+                    val m = l.media ?: continue
+                    val f = fileOf(m) ?: continue
+                    val (sp, r) = real[l.clip.id]!!
+                    val start = maxOf(r.startUs, at)
+                    if (r.endUs - start < 1_000) continue
+                    if (start > at) b.addGap(start - at)
+                    val srcStart = sp.inUs + ((start - r.startUs) * l.clip.speed).toLong()
+                    val srcEnd = sp.inUs + ((r.endUs - r.startUs) * l.clip.speed).toLong()
+                    val item = MediaItem.Builder().setUri(Uri.fromFile(f)).setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder().setStartPositionUs(srcStart).setEndPositionUs(srcEnd).build(),
+                    ).build()
+                    val gain = GainProcessor(sp, start)
+                    b.addItem(EditedMediaItem.Builder(item)
+                        .setDurationUs(maxOf(m.durationUs, srcEnd, 1))
+                        .setRemoveVideo(true)
+                        .setSpeed(speedOf(l.clip.speed))
+                        .setEffects(Effects(volumeOf(l.clip.volume) + listOfNotNull(gain.takeIf { it.needed }), emptyList()))
+                        .build())
+                    at = r.endUs
+                    any = true
+                }
+                if (any) b.build() else null
+            }
         }
+    }
 
-    private fun composition(p: Project, width: Int, height: Int): Composition? {
+    @androidx.annotation.VisibleForTesting
+    internal fun composition(p: Project, width: Int, height: Int): Composition? {
         var visual = videoSequences(p, width, height)
         val text = textSequences(p, width, height)
         // Text only: put it on black, like Windows.
         if (visual.isEmpty() && text.isNotEmpty()) visual = listOf(EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
-            .addItem(gap(p.durationUs, p.canvas.fps, width, height, bottom = true)).build())
+            .addItem(bottomGap(p, 0, p.durationUs, width, height)).build())
         val sequences = text + visual + audioSequences(p)
         if (sequences.isEmpty()) return null
         return Composition.Builder(sequences).build()
@@ -423,7 +557,12 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
 
     // ---- Preview -------------------------------------------------------------------------------
 
-    private fun player(): CompositionPlayer = player ?: CompositionPlayer.Builder(context).build().also { p ->
+    // Text, overlays, the canvas fill and transition lanes are each their own video sequence. The
+    // player's default graph takes one video input and fails on a second (it only logs a warning when
+    // the composition is set), so preview needs the multi-input graph that export already uses.
+    private fun player(): CompositionPlayer = player ?: CompositionPlayer.Builder(context)
+        .setVideoGraphFactory(androidx.media3.effect.MultipleInputVideoGraph.Factory())
+        .build().also { p ->
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) pause() }
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {

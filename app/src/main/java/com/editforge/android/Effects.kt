@@ -9,6 +9,7 @@ import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
+import androidx.media3.effect.ColorLut
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.MatrixTransformation
@@ -214,19 +215,25 @@ class CornerPinEffect(
 
 /**
  * A clip's [Look] as Media3 effects, in the Windows renderer's order: mirror, pixelate, blur, colour
- * LUT (the same table, from [Look.cube]), sharpen, RGB split, vignette, grain. Sizes come from the
- * frame each shader is given, through the same [Look] formulas FFmpeg's filters are set up with.
+ * LUT (the same table, from [Look.cube]), sharpen, RGB split, vignette, grain, then the moving
+ * effects (see [movingEffects]). Sizes come from the frame each shader is given, through the same
+ * [Look] formulas FFmpeg's filters are set up with.
+ *
+ * [clockUs] is the timeline time the moving effects count from (the clip's start). With a [gate]
+ * (an Effects-track clip, laid over everything beneath it), every step is on only for that time.
  */
 @UnstableApi
-fun lookEffects(look: Look): List<Effect> {
+fun lookEffects(look: Look, clockUs: Long = 0, gate: LongRange? = null): List<Effect> {
     if (look.isEmpty) return emptyList()
     val fx = mutableListOf<Effect>()
-    if (look.effect(EffectKind.MIRROR) != null) fx += ShaderEffect(MIRROR) { _, _, _, _ -> }
+    val on: (Long) -> Boolean = if (gate == null) { _ -> true } else { t -> t in gate }
+    fun shader(fragment: String, bind: (GlProgram, Long, Int, Int) -> Unit) = ShaderEffect(fragment, on, bind)
+    if (look.effect(EffectKind.MIRROR) != null) fx += shader(MIRROR) { _, _, _, _ -> }
     look.effect(EffectKind.PIXELATE)?.takeIf { it.amount > 0 }?.let { e ->
-        fx += ShaderEffect(PIXELATE) { p, _, w, h -> val b = Look.pixelBlock(e.amount, h).toFloat(); p.setFloatsUniform("uBlock", floatArrayOf(b / w, b / h)) }
+        fx += shader(PIXELATE) { p, _, w, h -> val b = Look.pixelBlock(e.amount, h).toFloat(); p.setFloatsUniform("uBlock", floatArrayOf(b / w, b / h)) }
     }
     look.effect(EffectKind.BLUR)?.takeIf { it.amount > 0 }?.let { e ->
-        for (horizontal in listOf(true, false)) fx += ShaderEffect(BLUR) { p, _, w, h ->
+        for (horizontal in listOf(true, false)) fx += shader(BLUR) { p, _, w, h ->
             // 25 taps across ±3σ: one pixel apart for small blurs, spread out (with filtering) for big ones.
             val sigma = Look.blurSigma(e.amount, h).toFloat().coerceAtLeast(0.01f)
             val spacing = maxOf(1f, sigma / 4f)
@@ -238,28 +245,31 @@ fun lookEffects(look: Look): List<Effect> {
         val n = Look.LUT_SIZE
         val c = look.cube(n)
         fun b(v: Float) = (v * 255f + 0.5f).toInt().coerceIn(0, 255)
-        fx += SingleColorLut.createFromCube(Array(n) { r -> Array(n) { g -> IntArray(n) { bl ->
+        val cube = Array(n) { r -> Array(n) { g -> IntArray(n) { bl ->
             val k = ((r * n + g) * n + bl) * 3
             (0xFF shl 24) or (b(c[k]) shl 16) or (b(c[k + 1]) shl 8) or b(c[k + 2])
-        } } })
+        } } }
+        fx += if (gate == null) SingleColorLut.createFromCube(cube) else GatedLut(cube, gate)
     }
     val q = Look.sharpenKernel(look.adjust.sharpen)[0].let { -it }
-    if (q > 0) fx += ShaderEffect(SHARPEN) { p, _, w, h ->
+    if (q > 0) fx += shader(SHARPEN) { p, _, w, h ->
         p.setFloatsUniform("uTexel", floatArrayOf(1f / w, 1f / h)); p.setFloatUniform("uQ", q.toFloat())
     }
     look.effect(EffectKind.RGB_SPLIT)?.takeIf { it.amount > 0 }?.let { e ->
-        fx += ShaderEffect(RGB_SPLIT) { p, _, w, _ -> p.setFloatUniform("uShift", Look.rgbShift(e.amount, w).toFloat() / w) }
+        fx += shader(RGB_SPLIT) { p, _, w, _ -> p.setFloatUniform("uShift", Look.rgbShift(e.amount, w).toFloat() / w) }
     }
-    if (look.adjust.vignette > 0) fx += ShaderEffect(VIGNETTE) { p, _, w, h ->
+    if (look.adjust.vignette > 0) fx += shader(VIGNETTE) { p, _, w, h ->
         p.setFloatsUniform("uSize", floatArrayOf(w.toFloat(), h.toFloat())); p.setFloatUniform("uAngle", Look.vignetteAngle(look.adjust.vignette).toFloat())
     }
     look.effect(EffectKind.GRAIN)?.takeIf { it.amount > 0 }?.let { e ->
-        fx += ShaderEffect(GRAIN) { p, t, w, h ->
+        fx += shader(GRAIN) { p, t, w, h ->
             p.setFloatsUniform("uSize", floatArrayOf(w.toFloat(), h.toFloat()))
             p.setFloatUniform("uSeed", ((t / 33_333) % 997).toFloat() * 1.37f)
-            p.setFloatUniform("uStrength", Look.grainStrength(e.amount) / 255f)
+            // FFmpeg's noise is ±strength/2 luma levels; in full-scale RGB that's ±strength/2/219.
+            p.setFloatUniform("uStrength", Look.grainStrength(e.amount) / 219f)
         }
     }
+    fx += movingEffects(look, clockUs, on)
     return fx
 }
 
@@ -267,34 +277,48 @@ fun lookEffects(look: Look): List<Effect> {
 @UnstableApi
 fun colorOnly(look: Look): List<Effect> = if (look.hasColor) lookEffects(Look(look.filter, look.strength, look.adjust.copy(vignette = 0.0, sharpen = 0.0))) else emptyList()
 
-/** A one-pass fragment shader effect; [bind] sets its uniforms for each frame (program, time µs, width, height). */
+/**
+ * A one-pass fragment shader effect; [bind] sets its uniforms for each frame (program, time µs, width,
+ * height). While [active] says no (an Effects-track clip outside its time), frames pass unchanged.
+ */
 @UnstableApi
-class ShaderEffect(private val fragment: String, private val bind: (GlProgram, Long, Int, Int) -> Unit) : GlEffect {
-    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = ShaderProgram(fragment, bind, useHdr)
+class ShaderEffect(
+    private val fragment: String,
+    private val active: (Long) -> Boolean,
+    private val bind: (GlProgram, Long, Int, Int) -> Unit,
+) : GlEffect {
+    constructor(fragment: String, bind: (GlProgram, Long, Int, Int) -> Unit) : this(fragment, { true }, bind)
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = ShaderProgram(fragment, active, bind, useHdr)
 }
 
 @UnstableApi
-private class ShaderProgram(fragment: String, private val bind: (GlProgram, Long, Int, Int) -> Unit, useHdr: Boolean) : BaseGlShaderProgram(useHdr, 1) {
-    private val program: GlProgram = try {
-        GlProgram(ChromaKeyProgram.VERTEX, fragment)
-    } catch (e: GlUtil.GlException) {
-        throw VideoFrameProcessingException(e)
-    }
+private class ShaderProgram(
+    fragment: String, private val active: (Long) -> Boolean, private val bind: (GlProgram, Long, Int, Int) -> Unit, useHdr: Boolean,
+) : BaseGlShaderProgram(useHdr, 1) {
+    private val program: GlProgram = compile(fragment)
+    /** The pass-through, made the first time the effect is off. */
+    private var copy: GlProgram? = null
     private var w = 1
     private var h = 1
 
-    init {
-        program.setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+    private fun compile(fragment: String) = try {
+        GlProgram(ChromaKeyProgram.VERTEX, fragment).apply {
+            setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+        }
+    } catch (e: GlUtil.GlException) {
+        throw VideoFrameProcessingException(e)
     }
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size { w = inputWidth; h = inputHeight; return Size(inputWidth, inputHeight) }
 
     override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
         try {
-            program.use()
-            program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
-            bind(program, presentationTimeUs, w, h)
-            program.bindAttributesAndUniforms()
+            val on = active(presentationTimeUs)
+            val p = if (on) program else copy ?: compile(COPY).also { copy = it }
+            p.use()
+            p.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            if (on) bind(p, presentationTimeUs, w, h)
+            p.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         } catch (e: GlUtil.GlException) {
             throw VideoFrameProcessingException(e, presentationTimeUs)
@@ -303,15 +327,64 @@ private class ShaderProgram(fragment: String, private val bind: (GlProgram, Long
 
     override fun release() {
         super.release()
-        try { program.delete() } catch (e: GlUtil.GlException) { throw VideoFrameProcessingException(e) }
+        try { program.delete(); copy?.delete() } catch (e: GlUtil.GlException) { throw VideoFrameProcessingException(e) }
+    }
+}
+
+/**
+ * A colour table that is on only during [gate] (an Effects-track clip), and the identity table
+ * otherwise. Media3 asks a [ColorLut] for its texture on every frame, so it can switch per frame.
+ */
+@UnstableApi
+class GatedLut(private val cube: Array<Array<IntArray>>, private val gate: LongRange) : ColorLut {
+    private var lut = -1
+    private var identity = -1
+
+    override fun getLutTextureId(presentationTimeUs: Long) = if (presentationTimeUs in gate) lut else identity
+    override fun getLength(presentationTimeUs: Long) = cube.size
+
+    override fun release() {
+        if (lut != -1) GlUtil.deleteTexture(lut)
+        if (identity != -1) GlUtil.deleteTexture(identity)
+        lut = -1; identity = -1
+    }
+
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+        val n = cube.size
+        try {
+            lut = GlUtil.createTexture(bitmap(cube))
+            identity = GlUtil.createTexture(bitmap(Array(n) { r -> Array(n) { g -> IntArray(n) { b ->
+                fun v(i: Int) = (i * 255f / (n - 1) + 0.5f).toInt()
+                (0xFF shl 24) or (v(r) shl 16) or (v(g) shl 8) or v(b)
+            } } }))
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e)
+        }
+        return super.toGlShaderProgram(context, useHdr)
+    }
+
+    companion object {
+        /** Media3's layout for a cube table (as [SingleColorLut] builds it): n wide, n² tall, red slowest. */
+        fun bitmap(cube: Array<Array<IntArray>>): android.graphics.Bitmap {
+            val n = cube.size
+            val px = IntArray(n * n * n)
+            for (r in 0 until n) for (g in 0 until n) for (b in 0 until n) px[b + n * (g + n * r)] = cube[r][g][b]
+            return android.graphics.Bitmap.createBitmap(px, n, n * n, android.graphics.Bitmap.Config.ARGB_8888)
+        }
     }
 }
 
 // Texture y runs upwards; FFmpeg's rows run downwards, so block grids are anchored at the top like FFmpeg's.
-private const val HEAD = """
+internal const val HEAD = """
 precision highp float;
 uniform sampler2D uTexSampler;
 varying vec2 vTexSamplingCoord;
+"""
+
+internal const val COPY = HEAD + """
+void main() {
+  gl_FragColor = texture2D(uTexSampler, vTexSamplingCoord);
+}
 """
 
 private const val MIRROR = HEAD + """
@@ -341,7 +414,7 @@ void main() {
 """
 
 /** One direction of a Gaussian blur (FFmpeg `gblur`); run twice. */
-private const val BLUR = HEAD + """
+internal const val BLUR = HEAD + """
 uniform vec2 uStep;
 uniform float uSigma;
 void main() {
@@ -374,7 +447,7 @@ void main() {
 """
 
 /** FFmpeg `rgbashift` with red moved left and blue right. */
-private const val RGB_SPLIT = HEAD + """
+internal const val RGB_SPLIT = HEAD + """
 uniform float uShift;
 void main() {
   vec2 p = vTexSamplingCoord;
