@@ -104,19 +104,30 @@ data class Adjust(
 
 /** Video effects (CapCut's "Effects" tab), each with an amount 0–1 unless [hasAmount] is false. */
 enum class EffectKind(val label: String, val hasAmount: Boolean = true, val defaultAmount: Double = 0.5,
-                      /** Changes over time (Windows draws these; the phone skips them for now). */
+                      /** Changes over time (runs on the clip's own clock; these are what an Effects-track clip offers). */
                       val moving: Boolean = false, val hint: String = "") {
     MIRROR("Mirror", hasAmount = false, defaultAmount = 1.0, hint = "Left half mirrored onto the right"),
     PIXELATE("Pixelate", defaultAmount = 0.4, hint = "Big square pixels"),
     BLUR("Blur", defaultAmount = 0.4, hint = "Soft focus"),
     RGB_SPLIT("RGB split", defaultAmount = 0.4, hint = "Colour fringes"),
     GRAIN("Grain", defaultAmount = 0.4, hint = "Film noise"),
+    GLOW("Glow", hint = "Bright parts bloom into a soft, dreamy glow"),
+    FISHEYE("Fisheye", hint = "Lens bulge: the middle swells, the edges curve"),
+    SPLIT("Split screen", defaultAmount = 0.25, hint = "The picture tiled 2×2, 3×3 or 4×4"),
+    EDGE_GLOW("Edge glow", hint = "Outlines light up in neon"),
+    NEGATIVE("Negative", hasAmount = false, defaultAmount = 1.0, hint = "Colours inverted, like a film negative"),
     SHAKE("Shake", moving = true, hint = "Handheld camera shake"),
     ZOOM_PULSE("Zoom pulse", moving = true, hint = "Punches in on a beat, about every ¾ s"),
     FLASH("Flash", moving = true, hint = "A white flash every second"),
     GLITCH("Glitch", moving = true, hint = "Bursts of jitter and colour tearing"),
     VHS("VHS", moving = true, hint = "Old tape: soft, washed out, colour bleed, scanlines, noise"),
     OLD_FILM("Old film", moving = true, hint = "Sepia, flicker and heavy grain"),
+    STROBE("Strobe", moving = true, hint = "Blinks dark six times a second"),
+    SWING("Swing", moving = true, hint = "The camera rocks side to side"),
+    RAINBOW("Rainbow", moving = true, hint = "A spectrum of colour sweeps across"),
+    LIGHT_LEAK("Light leak", moving = true, hint = "Warm light drifts across, like film leaking light"),
+    /** Drawn last, over everything else (moving effects included), so the bars stay put. */
+    BARS("Cinematic bars", hint = "Black bars top and bottom, widescreen style"),
 }
 
 data class VideoEffect(val kind: EffectKind, val amount: Double)

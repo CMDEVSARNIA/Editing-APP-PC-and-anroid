@@ -61,6 +61,16 @@ class EffectTrackRenderTest {
                 val d = diff(frame(at * 1_000_000L + 50_000), plain[at]!!)
                 assertTrue("${k.label} changes the picture ($d)", d > 4)
             }
+            // The second batch: each starts 0.05 s before a whole second, so 0.1 s in (a strobe's dark half,
+            // the leak's light coming in) lands on a footage frame we have.
+            for ((k, at) in listOf(EffectKind.STROBE to 1, EffectKind.SWING to 3, EffectKind.LIGHT_LEAK to 0, EffectKind.RAINBOW to 11)) {
+                e.addEffect(k, maxOf(0L, at * 1_000_000L - 50_000), 1_000_000)
+                val d = diff(frame(at * 1_000_000L + 50_000), plain[at]!!)
+                assertTrue("${k.label} changes the picture ($d)", d > 4)
+            }
+            // Strobe blinks dark.
+            assertTrue("strobe darkens", mean(frame(1_050_000), 1) < mean(plain[1]!!, 1) - 20)
+
             // Zoom pulse and glitch come and go: 0.6 s in there's neither.
             assertTrue("zoom settles 0.65 s in", diff(frame(5_650_000), plainAt[5_650_000L]!!) < 3)
             // Shake moves: two moments of it are each off from the footage at that moment.

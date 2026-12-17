@@ -176,6 +176,16 @@ UI at phone size, the same composables the APK runs).
   for the same frame: within 0.3–2.3 levels (of 255) on average for shake, flash, old film, glitch,
   VHS, and the same grain spread. Zoom pulse differs by about 4 levels because FFmpeg's `zoompan`
   snaps its window to whole pixels, so on Windows it steps slightly where the phone zooms smoothly.
+- **More effects, in the style of a paid tier (0.11, Windows and phone):** ten more, picked from what's
+  most used in short-form editing. Still: **Glow** (bright parts bloom into a soft glow), **Fisheye**
+  (lens bulge), **Split screen** (2×2, 3×3 or 4×4), **Edge glow** (outlines light up in neon),
+  **Negative** and **Cinematic bars** (drawn last, so they stay put under shakes). Moving: **Strobe**
+  (blinks dark six times a second), **Swing** (the camera rocks side to side, zoomed so no corner
+  shows), **Rainbow** (a spectrum sweeps across) and **Light leak** (warm light drifts across, already
+  coming in when the effect starts). These are EditForge's own versions of common effect types, not
+  copies of any app's presets. Their numbers live in `core/…/FxMath.kt`. In the WebGL check the
+  phone's shaders land within 0.3–1.5 levels of FFmpeg on average for all but fisheye (2.6, a half-pixel
+  difference in where `lenscorrection` samples).
 - **How both apps get the same colours:** the filter and colour sliders are one function in shared
   code that becomes a 33×33×33 colour lookup table; Windows gives it to FFmpeg's `lut3d`, Android to
   Media3's `SingleColorLut`. The Windows tests check rendered pixels against that function. Spatial
@@ -337,7 +347,7 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame, ✅ effects track and moving effects (shake, zoom pulse, flash, glitch, VHS, old film). Next: more transition kinds, LUT import, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame, ✅ effects track and moving effects (shake, zoom pulse, flash, glitch, VHS, old film), ✅ a second set of effects (glow, fisheye, split screen, edge glow, negative, cinematic bars, strobe, swing, rainbow, light leak). Next: particle overlays (snow, sparkles, fireworks), echo/motion-blur trails, person effects (outline, clone; need person cut-out), more transition kinds, LUT import, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
 | **3 · AI (on device)** ◐ | ✅ Auto captions on Windows (whisper.cpp), ✅ subtitle import / .srt export. Next: noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |

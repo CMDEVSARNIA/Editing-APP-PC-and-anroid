@@ -14,6 +14,7 @@ import com.editforge.core.model.Transitions
 import com.editforge.core.model.LayerGeometry
 import com.editforge.core.model.CropRect
 import com.editforge.core.model.EffectKind
+import com.editforge.core.model.FxMath
 import com.editforge.core.model.Look
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
@@ -403,7 +404,11 @@ class RenderGraph(
                 "[${tag}v][${tag}m]blend=all_mode=multiply,")
         }
         lk.effect(EffectKind.GRAIN)?.takeIf { it.amount > 0 }?.let { sb.append("format=yuva420p,noise=c0s=${Look.grainStrength(it.amount)}:c0f=t+u,") }
-        sb.append(moving(lk, w, h, localS, placeS))
+        sb.append(stillExtras(lk, w, h, tag))
+        sb.append(moving(lk, w, h, localS, placeS, tag))
+        lk.effect(EffectKind.BARS)?.takeIf { it.amount > 0 }?.let { val b = FxMath.barHeight(it.amount, h)
+            if (b > 0) sb.append("drawbox=x=0:y=0:w=iw:h=$b:c=black:t=fill,drawbox=x=0:y=ih-$b:w=iw:h=$b:c=black:t=fill,")
+        }
         return sb.toString()
     }
 
@@ -411,7 +416,53 @@ class RenderGraph(
      * The look's moving effects. They run on the clip's own clock (t = seconds since it starts, so a
      * still rendered mid-clip is the right moment of a shake or flash) and are put back at [placeS].
      */
-    private fun moving(lk: Look, w: Int, h: Int, localS: Double, placeS: Double): String {
+    /**
+     * Glow, fisheye, split screen, edge glow and negative ([FxMath]), after grain. All in RGB with alpha, which
+     * every step keeps (blend leaves its alpha plane, c3, as the picture's).
+     */
+    private fun stillExtras(lk: Look, w: Int, h: Int, tag: String): String {
+        val sb = StringBuilder()
+        lk.effect(EffectKind.GLOW)?.takeIf { it.amount > 0 }?.let { e ->
+            val th = FxMath.GLOW_THRESHOLD
+            val lut = "'clip((val-$th)*2,0,255)'"
+            val o = f(e.amount)
+            sb.append("format=gbrap,split[${tag}ga][${tag}gb];[${tag}gb]lutrgb=r=$lut:g=$lut:b=$lut,gblur=sigma=${f(FxMath.glowSigma(h))}:planes=7[${tag}gc];" +
+                "[${tag}ga][${tag}gc]blend=all_mode=screen:c0_opacity=$o:c1_opacity=$o:c2_opacity=$o:c3_opacity=0,")
+        }
+        lk.effect(EffectKind.FISHEYE)?.takeIf { it.amount > 0 }?.let { e ->
+            sb.append("format=gbrap,lenscorrection=k1=${f(FxMath.fisheyeK1(e.amount))}:k2=0:i=bilinear,")
+        }
+        lk.effect(EffectKind.SPLIT)?.let { e ->
+            val n = FxMath.splitCount(e.amount)
+            val cw = (w.toDouble() / n).roundToInt().coerceAtLeast(1); val ch = (h.toDouble() / n).roundToInt().coerceAtLeast(1)
+            val cols = (0 until n).joinToString("") { "[${tag}s$it]" }; val rows = (0 until n).joinToString("") { "[${tag}r$it]" }
+            sb.append("format=gbrap,scale=$cw:$ch,split=$n$cols;${cols}hstack=inputs=$n,split=$n$rows;${rows}vstack=inputs=$n,scale=$w:$h,")
+        }
+        lk.effect(EffectKind.EDGE_GLOW)?.takeIf { it.amount > 0 }?.let { e ->
+            val m = FxMath.edgeMixer().map { f(it) }
+            sb.append("format=gbrap,split[${tag}ea][${tag}eb];[${tag}eb]sobel=planes=7:scale=${f(FxMath.edgeScale(e.amount))}," +
+                "colorchannelmixer=${m[0]}:${m[1]}:${m[2]}:0:${m[3]}:${m[4]}:${m[5]}:0:${m[6]}:${m[7]}:${m[8]}:0[${tag}ec];" +
+                "[${tag}ea][${tag}ec]blend=all_mode=screen:c3_opacity=0,")
+        }
+        if (lk.effect(EffectKind.NEGATIVE) != null) sb.append("format=gbrap,negate,")
+        return sb.toString()
+    }
+
+    /**
+     * A strip of light ([FxMath.leak] or [FxMath.rainbow]) [strip] frame widths wide, drawn once at a
+     * quarter size and scaled up, scrolled by [scroll] (an FFmpeg expression of t, in frame widths)
+     * and blended ([mode]) over the picture at [opacity]. The strip runs on the picture's clock.
+     */
+    private fun light(tag: String, w: Int, h: Int, localS: Double, strip: Int, rgb: List<String>, scroll: String, mode: String, opacity: Double): String {
+        val qw = (strip * w / 4.0).roundToInt().coerceAtLeast(2); val qh = (h / 4.0).roundToInt().coerceAtLeast(2)
+        val o = f(opacity)
+        return "format=gbrap[${tag}lm];color=c=black:s=${qw}x$qh:r=$fps:d=${f(1.0 / fps)},format=gbrp," +
+            "geq=r='${rgb[0]}':g='${rgb[1]}':b='${rgb[2]}',scale=${strip * w}:$h:flags=bilinear,loop=loop=-1:size=1," +
+            "setpts=N/($fps*TB)+${f(localS)}/TB,crop=w=$w:h=$h:x='floor(($scroll)*$w)':y=0,format=gbrap[${tag}lp];" +
+            "[${tag}lm][${tag}lp]blend=all_mode=$mode:c0_opacity=$o:c1_opacity=$o:c2_opacity=$o:c3_opacity=0:shortest=1,"
+    }
+
+    private fun moving(lk: Look, w: Int, h: Int, localS: Double, placeS: Double, tag: String): String {
         val fx = lk.effects.filter { it.kind.moving && it.amount > 0 }
         if (fx.isEmpty()) return ""
         val local = "setpts=PTS-STARTPTS+${f(localS)}/TB,"
@@ -449,6 +500,25 @@ class RenderGraph(
                     val m = sepia.zip(id) { s, i -> f(i + (s - i) * a) }
                     sb.append("colorchannelmixer=${m[0]}:${m[1]}:${m[2]}:0:${m[3]}:${m[4]}:${m[5]}:0:${m[6]}:${m[7]}:${m[8]},")
                     sb.append("hue=b='${f(1.2 * a)}*sin(t*43)*sin(t*17)',noise=c0s=${(30 * a).roundToInt().coerceAtLeast(1)}:c0f=t+u,")
+                }
+                // Black at this opacity over a YUV frame scales its RGB by (1 − opacity), as the phone does.
+                EffectKind.STROBE -> sb.append("drawbox=x=0:y=0:w=iw:h=ih:c=black@${f(FxMath.strobeDarkness(a))}:t=fill:" +
+                    "enable='gte(mod(t,${f(1 / FxMath.STROBE_HZ)}),${f(0.5 / FxMath.STROBE_HZ)})',")
+                EffectKind.SWING -> {
+                    val z = FxMath.swingZoom(a, w, h)
+                    val zw = ((w * z / 2).roundToInt() * 2).coerceAtLeast(w); val zh = ((h * z / 2).roundToInt() * 2).coerceAtLeast(h)
+                    sb.append("scale=$zw:$zh,rotate=a='${f(FxMath.swingMaxAngle(a))}*sin(2*PI*t/${f(FxMath.SWING_PERIOD)})':ow=$w:oh=$h:c=none,format=yuva420p,")
+                }
+                EffectKind.LIGHT_LEAK -> {
+                    val u = "(${FxMath.LEAK_STRIP}*X/W)"; val v = "(Y/H)"
+                    val la = "exp(-pow(($u-1.5)/0.22,2)-pow(($v-0.4)/0.7,2))"; val lb = "exp(-pow(($u-1.7)/0.12,2)-pow(($v-0.75)/0.3,2))"
+                    val rgb = listOf("255*min(1,$la+0.7*$lb)", "255*min(1,0.5*$la+0.21*$lb)", "255*min(1,0.15*$la+0.28*$lb)")
+                    sb.append(light(tag + "k", w, h, localS, FxMath.LEAK_STRIP, rgb, "2*mod(t/${f(FxMath.LEAK_PERIOD)}+0.25,1)", "screen", a)).append("format=yuva420p,")
+                }
+                EffectKind.RAINBOW -> {
+                    val u = "(${FxMath.RAINBOW_STRIP}*X/W)"
+                    val rgb = listOf(0.0, 1 / 3.0, 2 / 3.0).map { p -> "255*(0.5+0.5*cos(2*PI*($u-${f(p)})))" }
+                    sb.append(light(tag + "r", w, h, localS, FxMath.RAINBOW_STRIP, rgb, "mod(t/${f(FxMath.RAINBOW_PERIOD)},1)", "screen", a * FxMath.RAINBOW_OPACITY)).append("format=yuva420p,")
                 }
                 else -> {}
             }

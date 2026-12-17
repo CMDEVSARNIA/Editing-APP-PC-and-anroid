@@ -83,7 +83,7 @@ fun movingEffects(look: Look, clockUs: Long, on: (Long) -> Boolean): List<Effect
                 p.setFloatUniform("uAdd", Motion.filmFlicker(a, local(t, clockUs)).toFloat())
                 noise(p, t, w, h, Motion.filmNoise(a))
             }
-            else -> {}
+            else -> movingExtra(e.kind, a, on) { t -> local(t, clockUs) }?.let { fx += it }
         }
     }
     return fx

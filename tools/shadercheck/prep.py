@@ -1,11 +1,11 @@
 import re, json, subprocess, math, base64
 import os
 R=os.path.join(os.path.dirname(os.path.abspath(__file__)),'../../app/src/main/java/com/editforge/android/')
-src=open(R+'Effects.kt').read()+open(R+'Moving.kt').read()
+src=open(R+'Effects.kt').read()+open(R+'Moving.kt').read()+open(R+'MoreEffects.kt').read()
 head=re.search(r'const val HEAD = """(.*?)"""', src, re.S).group(1)
 vert=re.search(r'const val VERTEX = """(.*?)"""', src, re.S).group(1)
 sh={}
-for name in ['COPY','CROP','GRADE','TRANSITION','RGB_SPLIT','BLUR']:
+for name in ['COPY','CROP','GRADE','TRANSITION','RGB_SPLIT','BLUR','GLOW','LENS','SPLIT','NEGATIVE','ROTATE','LIGHT','BARS','EDGES']:
     sh[name]=head+re.search(r'const val %s = HEAD \+ """(.*?)"""'%name, src, re.S).group(1)
 W,H=320,180
 def ff(vf, t=0.0, inp='in.png', fmt='rgb24'):
@@ -44,6 +44,39 @@ sig=0.3+0.0015*1080*a
 cases.append(dict(name='vhs softness', shader='BLUR2', ref=ff(f"gblur=sigma={sig}"), u={'uSigma':sig}))
 # Grain spread on flat grey (strength 20): FFmpeg's standard deviation vs the shader's
 cases.append(dict(name='noise spread', shader='GRADE', input='grey', ref=ff("noise=c0s=20:c0f=t+u", inp='grey.png'), u={'uNoise':20/2/219,'uSeed':3.0}, spread=True))
+
+# ---- Second batch (FxMath) ----
+fps=25
+lut="'clip((val-128)*2,0,255)'"
+cases.append(dict(name='glow', shader='GLOW', ref=ff(f"format=gbrap,split[a][b];[b]lutrgb=r={lut}:g={lut}:b={lut},gblur=sigma={0.02*H}:planes=7[c];[a][c]blend=all_mode=screen:c0_opacity={a}:c1_opacity={a}:c2_opacity={a}:c3_opacity=0"),
+  u={'uSize':[W,H],'uSigma':0.02*H,'uOpacity':a}))
+cases.append(dict(name='fisheye', shader='LENS', ref=ff(f"format=gbrap,lenscorrection=k1={-0.5*a}:k2=0:i=bilinear"), u={'uSize':[W,H],'uK':-0.5*a}))
+n=3; cw=round(W/n); ch=round(H/n)
+cols=''.join(f'[s{i}]' for i in range(n)); rows=''.join(f'[r{i}]' for i in range(n))
+cases.append(dict(name='split 3x3', shader='SPLIT', ref=ff(f"format=gbrap,scale={cw}:{ch},split={n}{cols};{cols}hstack=inputs={n},split={n}{rows};{rows}vstack=inputs={n},scale={W}:{H}"), u={'uSize':[W,H],'uN':n}))
+cases.append(dict(name='negative', shader='NEGATIVE', ref=ff("format=gbrap,negate"), u={}))
+t=0.36; amax=0.14*a; z=math.cos(amax)+math.sin(amax)*max(W,H)/min(W,H); ang=amax*math.sin(2*math.pi*t/1.2)
+zw=max(W,round(W*z/2)*2); zh=max(H,round(H*z/2)*2)
+cases.append(dict(name='swing', shader='ROTATE', ref=ff(f"scale={zw}:{zh},rotate=a='{amax}*sin(2*PI*t/1.2)':ow={W}:oh={H}:c=none", t), u={'uSize':[W,H],'uAngle':ang,'uZoom':z}))
+def light(strip, rgb, scroll, mode, t, a=a):
+    qw=max(2,round(strip*W/4)); qh=max(2,round(H/4))
+    return (f"format=gbrap[m];color=c=black:s={qw}x{qh}:r={fps}:d={1/fps},format=gbrp,geq=r='{rgb[0]}':g='{rgb[1]}':b='{rgb[2]}',scale={strip*W}:{H}:flags=bilinear,loop=loop=-1:size=1,"
+            f"setpts=N/({fps}*TB)+{t}/TB,crop=w={W}:h={H}:x='floor(({scroll})*{W})':y=0,format=gbrap[p];[m][p]blend=all_mode={mode}:c0_opacity={a}:c1_opacity={a}:c2_opacity={a}:c3_opacity=0:shortest=1")
+u_="(3*X/W)"; v_="(Y/H)"
+la=f"exp(-pow(({u_}-1.5)/0.22,2)-pow(({v_}-0.4)/0.7,2))"; lb=f"exp(-pow(({u_}-1.7)/0.12,2)-pow(({v_}-0.75)/0.3,2))"
+t=1.0; sc=2*mod(t/2.5+0.25,1)
+cases.append(dict(name='light leak', shader='LIGHT', ref=ff(light(3,[f"255*min(1,{la}+0.7*{lb})",f"255*min(1,0.5*{la}+0.21*{lb})",f"255*min(1,0.15*{la}+0.28*{lb})"],"2*mod(t/2.5+0.25,1)","screen",t), t),
+  u={'uSize':[W,H],'uScroll':math.floor(sc*W),'uKind':0,'uOpacity':a}))
+u_="(2*X/W)"; t=0.6; sc=mod(t/2,1)
+cases.append(dict(name='rainbow', shader='LIGHT', ref=ff(light(2,[f"255*(0.5+0.5*cos(2*PI*({u_}-{p})))" for p in (0,1/3,2/3)],"mod(t/2,1)","screen",t,a*0.6), t),
+  u={'uSize':[W,H],'uScroll':math.floor(sc*W),'uKind':1,'uOpacity':a*0.6}))
+b=round(H*0.13*a)
+cases.append(dict(name='bars', shader='BARS', ref=ff(f"drawbox=x=0:y=0:w=iw:h={b}:c=black:t=fill,drawbox=x=0:y=ih-{b}:w=iw:h={b}:c=black:t=fill"), u={'uSize':[W,H],'uBar':b}))
+t=0.12; k=1-0.9*a  # dark half of a blink
+cases.append(dict(name='strobe', shader='GRADE', ref=ff(f"drawbox=x=0:y=0:w=iw:h=ih:c=black@{0.9*a}:t=fill:enable='gte(mod(t,{1/6}),{0.5/6})'", t), u={'uR':[k,0,0],'uG':[0,k,0],'uB':[0,0,k]}))
+sc_=0.5+2.5*a; tint=[0.35,0.85,1.0]; L=[0.299,0.587,0.114]; mx=[tint[i//3]*L[i%3] for i in range(9)]
+cases.append(dict(name='edge glow', shader='EDGES', ref=ff(f"format=gbrap,split[a][b];[b]sobel=planes=7:scale={sc_},colorchannelmixer={mx[0]}:{mx[1]}:{mx[2]}:0:{mx[3]}:{mx[4]}:{mx[5]}:0:{mx[6]}:{mx[7]}:{mx[8]}:0[c];[a][c]blend=all_mode=screen:c3_opacity=0"),
+  u={'uSize':[W,H],'uScale':sc_,'uTint':tint}))
 json.dump(dict(vert=vert, shaders=sh, W=W, H=H, input=base64.b64encode(open('in.png','rb').read()).decode(),
    grey=base64.b64encode(open('grey.png','rb').read()).decode(), cases=cases), open('cases.json','w'))
 print(len(cases),'cases')

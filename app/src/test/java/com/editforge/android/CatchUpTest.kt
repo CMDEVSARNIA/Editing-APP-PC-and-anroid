@@ -118,6 +118,18 @@ class CatchUpTest {
     }
 
     /** The sound ramp follows timeline time from where Media3 says playback starts in the item. */
+    @Test fun everyEffectBuildsInTheWindowsOrder() {
+        // Each effect is one or more shader steps; the second batch sits after grain, the moving ones
+        // after that, bars last, as the Windows renderer chains them.
+        fun steps(k: EffectKind) = lookEffects(Look().withEffect(k, k.defaultAmount)).size
+        for (k in EffectKind.entries) assertTrue("${k.label} builds", steps(k) >= 1)
+        val all = EffectKind.entries.fold(Look()) { acc, k -> acc.withEffect(k, k.defaultAmount) }
+        val fx = lookEffects(all)
+        assertEquals(EffectKind.entries.sumOf { steps(it) }, fx.size)
+        // Gated (an Effects-track clip) they build the same.
+        assertEquals(fx.size, lookEffects(all, 0, 0L..1_000_000L).size)
+    }
+
     @Test fun gainProcessorRampsOnTheTimelineClock() {
         val clip = com.editforge.core.model.Clip("a", "t", null, "A", startUs = 0, inUs = 0, durationUs = 2_000_000, speed = 1.0, volume = 1.0, text = null, fadeInUs = 1_000_000)
         val g = GainProcessor(ClipSpan.plain(clip), itemStartUs = 0)

@@ -269,7 +269,9 @@ fun lookEffects(look: Look, clockUs: Long = 0, gate: LongRange? = null): List<Ef
             p.setFloatUniform("uStrength", Look.grainStrength(e.amount) / 219f)
         }
     }
+    fx += stillExtras(look, on)
     fx += movingEffects(look, clockUs, on)
+    barsEffect(look, on)?.let { fx += it }
     return fx
 }
 
