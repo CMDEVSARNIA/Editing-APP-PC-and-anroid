@@ -341,6 +341,19 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     private fun bottomGap(p: Project, fromUs: Long, toUs: Long, outW: Int, outH: Int) =
         gap(toUs - fromUs, p.canvas.fps, outW, outH, bottom = true, extra = overEffects(p, fromUs, toUs))
 
+    /**
+     * The overlay effects of the Effects track (snow, sparkles…) as one transparent, canvas-sized
+     * layer over the picture (under text, which stays readable): each drawn only in its clip's time.
+     */
+    private fun overlaySequence(p: Project, outW: Int, outH: Int): EditedMediaItemSequence? {
+        val fx = RenderPlan.effectClips(p).flatMap { c ->
+            c.look.effects.filter { it.kind.overlay && it.amount > 0 }.map { overlayEffect(it.kind, it.amount, c.startUs, c.startUs until c.endUs) }
+        }
+        if (fx.isEmpty() || p.durationUs <= 0) return null
+        return EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
+            .addItem(gap(p.durationUs, p.canvas.fps, outW, outH, bottom = false, extra = fx)).build()
+    }
+
     /** One item of a lane, at timeline [startUs, endUs). */
     private class Piece(val startUs: Long, val endUs: Long, val item: EditedMediaItem)
 
@@ -551,7 +564,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         // Text only: put it on black, like Windows.
         if (visual.isEmpty() && text.isNotEmpty()) visual = listOf(EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
             .addItem(bottomGap(p, 0, p.durationUs, width, height)).build())
-        val sequences = text + visual + audioSequences(p)
+        val overlay = if (simple || visual.isEmpty()) null else overlaySequence(p, width, height)
+        val sequences = text + listOfNotNull(overlay) + visual + audioSequences(p)
         if (sequences.isEmpty()) return null
         return Composition.Builder(sequences).build()
     }

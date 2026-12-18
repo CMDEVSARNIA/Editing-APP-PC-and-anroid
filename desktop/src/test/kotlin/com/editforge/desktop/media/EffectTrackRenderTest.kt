@@ -68,6 +68,10 @@ class EffectTrackRenderTest {
                 val d = diff(frame(at * 1_000_000L + 50_000), plain[at]!!)
                 assertTrue("${k.label} changes the picture ($d)", d > 4)
             }
+            // Echo needs the frames before: a still 0.3 s into one mixes in the moving footage's past.
+            e.addEffect(EffectKind.ECHO, 10_000_000L - 300_000, 1_000_000).also { id -> e.setLook(id, Look().withEffect(EffectKind.ECHO, 1.0)) }
+            val echoed = frame(10_050_000)
+            assertTrue("echo trails (${diff(echoed, plain[10]!!)})", diff(echoed, plain[10]!!) > 2)
             // Strobe blinks dark.
             assertTrue("strobe darkens", mean(frame(1_050_000), 1) < mean(plain[1]!!, 1) - 20)
 

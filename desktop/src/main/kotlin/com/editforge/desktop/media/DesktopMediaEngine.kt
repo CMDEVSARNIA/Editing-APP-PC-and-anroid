@@ -13,6 +13,8 @@ import com.editforge.core.media.MediaStore
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
 import kotlin.math.roundToInt
+import com.editforge.core.model.EffectKind
+import com.editforge.core.model.FxMath
 import com.editforge.core.model.Project
 import com.editforge.core.tracking.FrameSource
 import com.editforge.core.tracking.GrayFrame
@@ -110,7 +112,8 @@ class DesktopMediaEngine(
     private fun graph(p: Project, from: Long, to: Long, w: Int, h: Int, dir: File = work, feeds: LayerFeeds? = null, base: String = "black",
                       threads: Int = 0, keyframesOnly: Boolean = false) =
         RenderGraph(p, ff::filterScript, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font,
-            feed = { f -> (feeds ?: error("no layer feeds for this render")).open(f) }, base = base, threads = threads, keyframesOnly = keyframesOnly)
+            feed = { f -> (feeds ?: error("no layer feeds for this render")).open(f) },
+            generate = { gw, gh, n, draw -> (feeds ?: error("no layer feeds for this render")).generate(gw, gh, n, draw) }, base = base, threads = threads, keyframesOnly = keyframesOnly)
 
     private fun previewSize(p: Project) = RenderGraph.fit(p.canvas.width, p.canvas.height, 960, 540)
 
@@ -129,14 +132,26 @@ class DesktopMediaEngine(
         }
     }
 
+    /**
+     * How far before [t] a still must start rendering: an echo mixes in the frames before, so with one
+     * on screen the render begins those frames early and keeps only the last.
+     */
+    private fun preroll(p: Project, t: Long): Long {
+        val echo = p.tracks.filter { !it.hidden }.flatMap { it.clips }
+            .any { c -> t >= c.startUs && t < c.endUs && (c.look.effect(EffectKind.ECHO)?.amount ?: 0.0) > 0 }
+        return if (echo) minOf(t, (FxMath.ECHO_FRAMES - 1) * 1_000_000L / p.canvas.fps) else 0L
+    }
+
     fun renderFrameBgra(p: Project, t: Long, base: String = "black", rough: Boolean = false): Pair<Pair<Int, Int>, ByteArray> {
         val (w, h) = previewSize(p)
+        val pre = if (rough) 0L else preroll(p, t)
         LayerFeeds(ff, work).use { feeds ->
-            val g = graph(p, t, t + 1_000_000L / p.canvas.fps, w, h, feeds = feeds, base = base, threads = stillThreads, keyframesOnly = rough)
+            val g = graph(p, t - pre, t + 1_000_000L / p.canvas.fps, w, h, feeds = feeds, base = base, threads = stillThreads, keyframesOnly = rough)
             val bytes = try {
                 ff.run(ff.ffmpeg, listOf("-hide_banner", "-loglevel", "error") + g.build(audio = false) +
                     (if (stillThreads > 0) listOf("-filter_complex_threads", "$stillThreads") else emptyList()) +
-                    listOf("-map", "[vout]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 60, work)
+                    listOf("-map", "[vout]") + (if (pre > 0) listOf("-ss", Ffmpeg.secs(pre)) else emptyList()) +
+                    listOf("-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "-"), 60, work)
             } catch (e: FfmpegException) { feeds.check(); throw e } // a failed layer is the likelier cause
             feeds.check()
             return (w to h) to bytes

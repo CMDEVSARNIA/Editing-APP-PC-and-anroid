@@ -122,12 +122,37 @@ class CatchUpTest {
         // Each effect is one or more shader steps; the second batch sits after grain, the moving ones
         // after that, bars last, as the Windows renderer chains them.
         fun steps(k: EffectKind) = lookEffects(Look().withEffect(k, k.defaultAmount)).size
-        for (k in EffectKind.entries) assertTrue("${k.label} builds", steps(k) >= 1)
+        // Overlays (snow…) aren't part of a look: they're their own layer (see the overlay test).
+        for (k in EffectKind.entries) assertTrue("${k.label} builds", if (k.overlay) steps(k) == 0 else steps(k) >= 1)
         val all = EffectKind.entries.fold(Look()) { acc, k -> acc.withEffect(k, k.defaultAmount) }
         val fx = lookEffects(all)
         assertEquals(EffectKind.entries.sumOf { steps(it) }, fx.size)
         // Gated (an Effects-track clip) they build the same.
         assertEquals(fx.size, lookEffects(all, 0, 0L..1_000_000L).size)
+    }
+
+    @Test fun overlaysAreTheirOwnLayerAboveThePicture() = runBlocking {
+        val id = app.workspace.createProject("Overlays", Canvas.Landscape)
+        val e = app.workspace.editor(id)
+        val pic = MediaImporter(app.contentResolver, app.media).import(e, resource("pic.png"))!!
+        e.addClip(e.snapshot().mainTrack!!.id, 0, 4_000_000, mediaId = pic.mediaId)
+        val engine = AndroidMediaEngine(app, app.media)
+        try {
+            val plain = engine.composition(e.snapshot(), 640, 360)!!.sequences.count { C.TRACK_TYPE_VIDEO in it.trackTypes }
+            e.addEffect(EffectKind.SNOW, 0)
+            e.addEffect(EffectKind.ECHO, 1_000_000)
+            val c = engine.composition(e.snapshot(), 640, 360)!!
+            val video = c.sequences.filter { C.TRACK_TYPE_VIDEO in it.trackTypes }
+            assertEquals("one more layer, for the snow", plain + 1, video.size)
+            // On top (first), a single transparent item the length of the project, with the snow on it.
+            val top = video.first().editedMediaItems.single()
+            assertEquals(e.snapshot().durationUs, top.durationUs)
+            assertEquals(1, top.effects.videoEffects.count { it is ShaderEffect })
+            // The echo is part of the picture's own effects.
+            assertTrue(video.drop(1).flatMap { it.editedMediaItems }.any { item -> item.effects.videoEffects.any { it is EchoEffect } })
+        } finally {
+            engine.release()
+        }
     }
 
     @Test fun gainProcessorRampsOnTheTimelineClock() {

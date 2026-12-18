@@ -107,13 +107,17 @@ fun AdjustSection(clip: Clip, editor: Editor) {
     }
 }
 
-/** Effects, each with an amount: mirror, pixelate, blur, RGB split, grain, and where [moving] the moving ones (shake, flash…). */
+/**
+ * Effects, each with an amount: mirror, pixelate, blur, RGB split, grain…, where [moving] the moving
+ * ones (shake, flash…), and where [overlays] (an Effects-track clip) the overlays (snow, sparkles…).
+ */
 @Composable
-fun VideoEffectsSection(clip: Clip, editor: Editor, moving: Boolean = false) {
+fun VideoEffectsSection(clip: Clip, editor: Editor, moving: Boolean = false, overlays: Boolean = false) {
     val lk = clip.look
     SectionLabel("Effects")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        EffectKind.entries.filter { moving || !it.moving }.forEach { k ->
+        // Overlays (snow, sparkles…) cover the whole canvas, so they're offered on Effects-track clips only.
+        EffectKind.entries.filter { (moving || !it.moving) && (overlays || !it.overlay) }.forEach { k ->
             val on = lk.effect(k) != null
             FilterChip(on, { editor.setLook(clip.id, lk.withEffect(k, if (on) null else k.defaultAmount), if (on) "${k.label} off" else k.label) },
                 label = { Text(k.label) }, colors = chipColors)

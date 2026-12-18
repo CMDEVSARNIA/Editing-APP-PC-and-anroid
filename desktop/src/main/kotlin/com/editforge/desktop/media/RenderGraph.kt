@@ -18,6 +18,7 @@ import com.editforge.core.model.FxMath
 import com.editforge.core.model.Look
 import com.editforge.core.model.Media
 import com.editforge.core.model.MediaKind
+import com.editforge.core.model.Overlays
 import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
 import com.editforge.core.model.TextAlign
@@ -53,6 +54,8 @@ class RenderGraph(
     private val fontFile: File,
     /** Starts a moved/pinned layer (warped outside FFmpeg, see [LayerFeed]); returns the URL to read it from. */
     private val feed: (LayerFeed) -> String = { error("this render has no layer feeds") },
+    /** Serves frames drawn here (width, height, count, frame n as RGBA); returns the URL to read them from. */
+    private val generate: (Int, Int, Int, (Int) -> ByteArray) -> String = { _, _, _, _ -> error("this render has no layer feeds") },
     /** The empty canvas's colour (white too when matting a layer out, see DesktopMediaEngine.layerSplit). */
     private val base: String = "black",
     /** Decoder threads per input (0: FFmpeg's choice, every core). Previews use few, so the editor stays smooth. */
@@ -463,7 +466,7 @@ class RenderGraph(
     }
 
     private fun moving(lk: Look, w: Int, h: Int, localS: Double, placeS: Double, tag: String): String {
-        val fx = lk.effects.filter { it.kind.moving && it.amount > 0 }
+        val fx = lk.effects.filter { it.kind.moving && !it.kind.overlay && it.amount > 0 }
         if (fx.isEmpty()) return ""
         val local = "setpts=PTS-STARTPTS+${f(localS)}/TB,"
         val sb = StringBuilder("format=yuva420p,").append(local)
@@ -509,6 +512,7 @@ class RenderGraph(
                     val zw = ((w * z / 2).roundToInt() * 2).coerceAtLeast(w); val zh = ((h * z / 2).roundToInt() * 2).coerceAtLeast(h)
                     sb.append("scale=$zw:$zh,rotate=a='${f(FxMath.swingMaxAngle(a))}*sin(2*PI*t/${f(FxMath.SWING_PERIOD)})':ow=$w:oh=$h:c=none,format=yuva420p,")
                 }
+                EffectKind.ECHO -> sb.append("tmix=frames=${FxMath.ECHO_FRAMES}:weights='${FxMath.echoWeights(a).joinToString(" ") { f(it) }}',")
                 EffectKind.LIGHT_LEAK -> {
                     val u = "(${FxMath.LEAK_STRIP}*X/W)"; val v = "(Y/H)"
                     val la = "exp(-pow(($u-1.5)/0.22,2)-pow(($v-0.4)/0.7,2))"; val lb = "exp(-pow(($u-1.7)/0.12,2)-pow(($v-0.75)/0.3,2))"
@@ -536,13 +540,27 @@ class RenderGraph(
         RenderPlan.effectClips(project).filter { it.endUs > fromUs && it.startUs < toUs }.forEachIndexed { i, c ->
             val segStart = maxOf(c.startUs, fromUs); val segEnd = minOf(c.endUs, toUs)
             val a = f((segStart - fromUs) / 1e6); val b = f((segEnd - fromUs) / 1e6)
-            val chain = look(c, width, height, part = 900_000L + i, localS = (segStart - c.startUs) / 1e6, placeS = (segStart - fromUs) / 1e6)
-            if (chain.isEmpty()) return@forEachIndexed
-            filters += "[$last]split[fa$i][fb$i]"
-            filters += "[fb$i]trim=start=$a:end=$b,setpts=PTS-STARTPTS+${f((segStart - c.startUs) / 1e6)}/TB," + chain +
-                "setpts=PTS-STARTPTS+$a/TB,format=yuv420p[fc$i]"
-            filters += "[fa$i][fc$i]overlay=0:0:eof_action=pass:enable='between(t,$a,$b)'[fx$i]"
-            last = "fx$i"
+            val (drawn, changes) = c.look.effects.partition { it.kind.overlay }
+            val plain = c.copy(look = c.look.copy(effects = changes))
+            val chain = if (plain.look.isEmpty) "" else look(plain, width, height, part = 900_000L + i, localS = (segStart - c.startUs) / 1e6, placeS = (segStart - fromUs) / 1e6)
+            if (chain.isNotEmpty()) {
+                filters += "[$last]split[fa$i][fb$i]"
+                filters += "[fb$i]trim=start=$a:end=$b,setpts=PTS-STARTPTS+${f((segStart - c.startUs) / 1e6)}/TB," + chain +
+                    "setpts=PTS-STARTPTS+$a/TB,format=yuv420p[fc$i]"
+                filters += "[fa$i][fc$i]overlay=0:0:eof_action=pass:enable='between(t,$a,$b)'[fx$i]"
+                last = "fx$i"
+            }
+            // Snow, sparkles…: frames drawn by [Overlays] on the effect's own clock, laid over the picture.
+            drawn.filter { it.amount > 0 }.forEachIndexed { j, e ->
+                val frames = ((segEnd - segStart) * fps / 1_000_000.0).let { kotlin.math.ceil(it - 1e-9).toInt() }.coerceAtLeast(1)
+                val clock = (segStart - c.startUs) / 1e6
+                val painter = Overlays.Painter(width, height)
+                val url = generate(width, height, frames) { n -> painter.frame(e.kind, e.amount, clock + n.toDouble() / fps) }
+                inputs += listOf("-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "${width}x$height", "-framerate", "$fps", "-i", url)
+                filters += "[${inputCount++}:v]setpts=PTS-STARTPTS+$a/TB,setsar=1[po$i$j]"
+                filters += "[$last][po$i$j]overlay=0:0:eof_action=pass:format=auto[pf$i$j]"
+                last = "pf$i$j"
+            }
         }
         return last
     }

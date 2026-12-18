@@ -1,11 +1,11 @@
 import re, json, subprocess, math, base64
 import os
 R=os.path.join(os.path.dirname(os.path.abspath(__file__)),'../../app/src/main/java/com/editforge/android/')
-src=open(R+'Effects.kt').read()+open(R+'Moving.kt').read()+open(R+'MoreEffects.kt').read()
+src=open(R+'Effects.kt').read()+open(R+'Moving.kt').read()+open(R+'MoreEffects.kt').read()+open(R+'Echo.kt').read()
 head=re.search(r'const val HEAD = """(.*?)"""', src, re.S).group(1)
 vert=re.search(r'const val VERTEX = """(.*?)"""', src, re.S).group(1)
 sh={}
-for name in ['COPY','CROP','GRADE','TRANSITION','RGB_SPLIT','BLUR','GLOW','LENS','SPLIT','NEGATIVE','ROTATE','LIGHT','BARS','EDGES']:
+for name in ['COPY','CROP','GRADE','TRANSITION','RGB_SPLIT','BLUR','GLOW','LENS','SPLIT','NEGATIVE','ROTATE','LIGHT','BARS','EDGES','PARTICLES','ECHO']:
     sh[name]=head+re.search(r'const val %s = HEAD \+ """(.*?)"""'%name, src, re.S).group(1)
 W,H=320,180
 def ff(vf, t=0.0, inp='in.png', fmt='rgb24'):
@@ -77,6 +77,15 @@ cases.append(dict(name='strobe', shader='GRADE', ref=ff(f"drawbox=x=0:y=0:w=iw:h
 sc_=0.5+2.5*a; tint=[0.35,0.85,1.0]; L=[0.299,0.587,0.114]; mx=[tint[i//3]*L[i%3] for i in range(9)]
 cases.append(dict(name='edge glow', shader='EDGES', ref=ff(f"format=gbrap,split[a][b];[b]sobel=planes=7:scale={sc_},colorchannelmixer={mx[0]}:{mx[1]}:{mx[2]}:0:{mx[3]}:{mx[4]}:{mx[5]}:0:{mx[6]}:{mx[7]}:{mx[8]}:0[c];[a][c]blend=all_mode=screen:c3_opacity=0"),
   u={'uSize':[W,H],'uScale':sc_,'uTint':tint}))
-json.dump(dict(vert=vert, shaders=sh, W=W, H=H, input=base64.b64encode(open('in.png','rb').read()).decode(),
+# Echo: five earlier frames of moving footage and the current one, vs tmix on the same frames.
+subprocess.run(['ffmpeg','-loglevel','error','-y','-f','lavfi','-i',f'testsrc2=s={W}x{H}:r=25:d=0.24','-frames:v','6','f%d.png'],check=True)
+k=0.55+0.35*a; ew=[k**(5-j) for j in range(6)]
+eref=base64.b64encode(subprocess.run(['ffmpeg','-loglevel','error','-framerate','25','-i','f%d.png','-vf',f"format=yuv444p,tmix=frames=6:weights='{' '.join(map(str,ew))}',format=rgb24",
+  '-f','rawvideo','-pix_fmt','rgb24','-'],capture_output=True,check=True).stdout[-W*H*3:]).decode()
+frames={f'f{i}':base64.b64encode(open(f'f{i}.png','rb').read()).decode() for i in range(1,7)}
+cases.append(dict(name='echo', shader='ECHO', input='f6', textures={f'uH{j}':f'f{j+1}' for j in range(5)}, ref=eref, u={f'uW{j}':ew[j]/sum(ew) for j in range(6)}))
+oc=os.path.join(os.path.dirname(os.path.abspath(__file__)),'../../core/build/overlay-cases.json')
+overlays=json.load(open(oc)) if os.path.isfile(oc) else []
+json.dump(dict(vert=vert, shaders=sh, W=W, H=H, overlays=overlays, frames=frames, input=base64.b64encode(open('in.png','rb').read()).decode(),
    grey=base64.b64encode(open('grey.png','rb').read()).decode(), cases=cases), open('cases.json','w'))
 print(len(cases),'cases')

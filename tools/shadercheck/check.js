@@ -38,7 +38,7 @@ const data = JSON.parse(fs.readFileSync('cases.json'));
       const all = Object.assign({ uR: [1,0,0], uG: [0,1,0], uB: [0,0,1], uAdd: 0, uSat: 1, uNoise: 0, uSeed: 0, uSize: [W, H], uPeriod: 0, uDark: 0 }, uniforms);
       for (const [k, v] of Object.entries(all)) {
         const l = gl.getUniformLocation(p, k); if (l === null) continue;
-        if (!Array.isArray(v)) gl.uniform1f(l, v); else if (v.length === 2) gl.uniform2fv(l, v); else if (v.length === 3) gl.uniform3fv(l, v); else gl.uniform4fv(l, v);
+        if (!Array.isArray(v)) gl.uniform1f(l, v); else if (k === 'uB') gl.uniform2fv(l, v); else if (v.length > 4) gl.uniform4fv(l, v); else if (v.length === 2) gl.uniform2fv(l, v); else if (v.length === 3) gl.uniform3fv(l, v); else gl.uniform4fv(l, v);
       }
       gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
@@ -48,6 +48,7 @@ const data = JSON.parse(fs.readFileSync('cases.json'));
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) for (let c = 0; c < 3; c++) rgb[(y * W + x) * 3 + c] = px[((H - 1 - y) * W + x) * 4 + c];
       return { rgb, alpha: Array.from(px.filter((_, i) => i % 4 === 3)) }; }
     const inputs = { in: tex(await image(data.input)), grey: tex(await image(data.grey)) };
+    for (const [k, v] of Object.entries(data.frames || {})) inputs[k] = tex(await image(v));
     const results = [];
     for (const name of Object.keys(data.shaders)) { try { program(name); logs[name] = 'ok'; } catch (e) { logs[name] = String(e); } }
     for (const c of data.cases) {
@@ -56,6 +57,13 @@ const data = JSON.parse(fs.readFileSync('cases.json'));
         const [f1, t1] = fbo();
         draw('BLUR', input, { uStep: [1 / W, 0], uSigma: c.u.uSigma }, f1);
         draw('BLUR', t1, { uStep: [0, 1 / H], uSigma: c.u.uSigma }, null);
+      } else if (c.textures) {
+        // Extra samplers on units 1…, set before the draw binds unit 0.
+        const p = program(c.shader); gl.useProgram(p);
+        Object.entries(c.textures).forEach(([name, key], j) => {
+          gl.activeTexture(gl.TEXTURE1 + j); gl.bindTexture(gl.TEXTURE_2D, inputs[key]); gl.uniform1i(gl.getUniformLocation(p, name), j + 1);
+        });
+        draw(c.shader, input, c.u, null);
       } else draw(c.shader, input, c.u, null);
       const got = read().rgb;
       const ref = Uint8Array.from(atob(c.ref), ch => ch.charCodeAt(0));
@@ -68,6 +76,22 @@ const data = JSON.parse(fs.readFileSync('cases.json'));
       for (let y = 0; y < H; y++) for (let x = c.skipcol0 ? 1 : 0; x < W; x++) for (let k = 0; k < 3; k++) {
         const i = (y * W + x) * 3 + k; const d = Math.abs(got[i] - ref[i]); sum += d; n++; worst = Math.max(worst, d); }
       results.push({ name: c.name, meanDiff: +(sum / n).toFixed(2), worst });
+    }
+    // Overlays (snow, sparkles…): the particle shader on a clear layer vs the frames Windows draws (core Overlays.Painter).
+    for (const o of data.overlays || []) {
+      const clear = tex(null);
+      draw('PARTICLES', clear, o.u, null);
+      const r = read();
+      const ref = Uint8Array.from(atob(o.rgba), ch => ch.charCodeAt(0));
+      let sum = 0, n = 0, worst = 0, cov = 0;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x; const ga = r.alpha[(H - 1 - y) * W + x]; const ra = ref[i * 4 + 3];
+        if (ra > 0) cov++;
+        const vals = [[ga, ra]];
+        for (let k = 0; k < 3; k++) vals.push([r.rgb[i * 3 + k] * ga / 255, ref[i * 4 + k] * ra / 255]);
+        for (const [g, e] of vals) { const d = Math.abs(g - e); sum += d; n++; worst = Math.max(worst, d); }
+      }
+      results.push({ name: 'overlay ' + o.name, meanDiff: +(sum / n).toFixed(3), worst: +worst.toFixed(1), coveredPx: cov });
     }
     // Transition: moved 30% right, half see-through, 20% darker, compared with the input itself.
     {

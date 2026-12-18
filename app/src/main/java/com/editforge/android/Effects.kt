@@ -37,7 +37,7 @@ class ChromaKeyEffect(private val key: ChromaKey) : GlEffect {
 }
 
 @UnstableApi
-private class ChromaKeyProgram(key: ChromaKey, useHdr: Boolean) : BaseGlShaderProgram(useHdr, 1) {
+internal class ChromaKeyProgram(key: ChromaKey, useHdr: Boolean) : BaseGlShaderProgram(useHdr, 1) {
     private val program: GlProgram = try {
         GlProgram(VERTEX, FRAGMENT)
     } catch (e: GlUtil.GlException) {
@@ -287,15 +287,19 @@ fun colorOnly(look: Look): List<Effect> = if (look.hasColor) lookEffects(Look(lo
 class ShaderEffect(
     private val fragment: String,
     private val active: (Long) -> Boolean,
+    /** Uniform arrays, set straight through GL once the program's own uniforms are bound. */
+    private val arrays: ((GlProgram, Long) -> Unit)?,
     private val bind: (GlProgram, Long, Int, Int) -> Unit,
 ) : GlEffect {
-    constructor(fragment: String, bind: (GlProgram, Long, Int, Int) -> Unit) : this(fragment, { true }, bind)
-    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = ShaderProgram(fragment, active, bind, useHdr)
+    constructor(fragment: String, active: (Long) -> Boolean, bind: (GlProgram, Long, Int, Int) -> Unit) : this(fragment, active, null, bind)
+    constructor(fragment: String, bind: (GlProgram, Long, Int, Int) -> Unit) : this(fragment, { true }, null, bind)
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = ShaderProgram(fragment, active, bind, arrays, useHdr)
 }
 
 @UnstableApi
 private class ShaderProgram(
-    fragment: String, private val active: (Long) -> Boolean, private val bind: (GlProgram, Long, Int, Int) -> Unit, useHdr: Boolean,
+    fragment: String, private val active: (Long) -> Boolean, private val bind: (GlProgram, Long, Int, Int) -> Unit,
+    private val arrays: ((GlProgram, Long) -> Unit)?, useHdr: Boolean,
 ) : BaseGlShaderProgram(useHdr, 1) {
     private val program: GlProgram = compile(fragment)
     /** The pass-through, made the first time the effect is off. */
@@ -321,6 +325,7 @@ private class ShaderProgram(
             p.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
             if (on) bind(p, presentationTimeUs, w, h)
             p.bindAttributesAndUniforms()
+            if (on) arrays?.invoke(p, presentationTimeUs)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         } catch (e: GlUtil.GlException) {
             throw VideoFrameProcessingException(e, presentationTimeUs)

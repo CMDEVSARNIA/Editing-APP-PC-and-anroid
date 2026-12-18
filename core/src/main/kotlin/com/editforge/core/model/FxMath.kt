@@ -112,6 +112,16 @@ object FxMath {
     /** FFmpeg blend's screen of one 0..1 level of the picture [a] with the light [b]. */
     fun screen(a: Double, b: Double) = 1 - (1 - a) * (1 - b)
 
+    // ---- Echo: each frame mixed with the five before it, older ones fainter (FFmpeg tmix) -------
+
+    const val ECHO_FRAMES = 6
+
+    /** tmix's weights, oldest frame first, the current frame last (it starts by repeating its first frame). */
+    fun echoWeights(amount: Double): DoubleArray {
+        val k = 0.55 + 0.35 * amount
+        return DoubleArray(ECHO_FRAMES) { j -> k.pow(ECHO_FRAMES - 1 - j) }
+    }
+
     // ---- Cinematic bars -------------------------------------------------------------------
 
     /** Height of each bar in pixels: up to 13% of the frame top and bottom (about 2.39:1 on 16:9). */

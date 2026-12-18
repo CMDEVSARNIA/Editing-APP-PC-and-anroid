@@ -6,6 +6,8 @@ import androidx.media3.common.util.UnstableApi
 import com.editforge.core.model.EffectKind
 import com.editforge.core.model.FxMath
 import com.editforge.core.model.Look
+import com.editforge.core.model.Overlays
+import android.opengl.GLES20
 
 /*
  * The second batch of effects on the phone: glow, fisheye, split screen, negative (after grain),
@@ -61,6 +63,7 @@ internal fun movingExtra(kind: EffectKind, a: Double, on: (Long) -> Boolean, clo
         p.setFloatUniform("uAngle", FxMath.swingAngle(a, clock(t)).toFloat())
         p.setFloatUniform("uZoom", FxMath.swingZoom(a, w, h).toFloat())
     }
+    EffectKind.ECHO -> EchoEffect(FxMath.echoWeights(a), on)
     EffectKind.RAINBOW, EffectKind.LIGHT_LEAK -> ShaderEffect(LIGHT, on) { p, t, w, h ->
         val leak = kind == EffectKind.LIGHT_LEAK
         val s = if (leak) FxMath.leakScroll(clock(t)) else FxMath.rainbowScroll(clock(t))
@@ -222,5 +225,99 @@ void main() {
   float row = floor((1.0 - vTexSamplingCoord.y) * uSize.y);
   if (row < uBar || row >= uSize.y - uBar) c.rgb = vec3(0.0);
   gl_FragColor = c;
+}
+"""
+
+/**
+ * An overlay effect (snow, sparkles, hearts, fireworks, lightning) drawn over a transparent,
+ * canvas-sized layer from [Overlays]: the same particles, shapes and bolt as the frames Windows
+ * draws. [clockUs] is the effect clip's start, [gate] its time.
+ */
+@UnstableApi
+internal fun overlayEffect(kind: EffectKind, amount: Double, clockUs: Long, gate: LongRange): Effect {
+    var size = 1 to 1
+    return ShaderEffect(PARTICLES, { it in gate }, arrays = { p, t ->
+        val (w, h) = size
+        val s = (t - clockUs) / 1_000_000.0
+        val sparks = Overlays.sparks(kind, amount, s, w, h)
+        val pos = FloatArray(Overlays.MAX * 4); val col = FloatArray(Overlays.MAX * 4)
+        sparks.forEachIndexed { i, k ->
+            pos[i * 4] = k.x.toFloat(); pos[i * 4 + 1] = k.y.toFloat(); pos[i * 4 + 2] = k.r.toFloat(); pos[i * 4 + 3] = k.a.toFloat()
+            col[i * 4] = k.red.toFloat(); col[i * 4 + 1] = k.green.toFloat(); col[i * 4 + 2] = k.blue.toFloat(); col[i * 4 + 3] = k.shape.toFloat()
+        }
+        val bolt = if (kind == EffectKind.LIGHTNING) Overlays.bolt(amount, s, w, h) else null
+        val pts = FloatArray(Overlays.BOLT_POINTS * 2) { i -> bolt?.points?.get(i)?.toFloat() ?: 0f }
+        GLES20.glUniform1f(p.getUniformLocation("uN"), sparks.size.toFloat())
+        GLES20.glUniform4fv(p.getUniformLocation("uP"), Overlays.MAX, pos, 0)
+        GLES20.glUniform4fv(p.getUniformLocation("uC"), Overlays.MAX, col, 0)
+        GLES20.glUniform2fv(p.getUniformLocation("uB"), Overlays.BOLT_POINTS, pts, 0)
+        GLES20.glUniform1f(p.getUniformLocation("uBolt"), (bolt?.alpha ?: 0.0).toFloat())
+        GLES20.glUniform1f(p.getUniformLocation("uFlash"), (bolt?.flash ?: 0.0).toFloat())
+    }) { p, _, w, h ->
+        size = w to h
+        p.setFloatsUniform("uSize", floatArrayOf(w.toFloat(), h.toFloat()))
+        p.setFloatsUniform("uBoltRgb", Overlays.BOLT_RGB.map { it.toFloat() }.toFloatArray())
+    }
+}
+
+/**
+ * [Overlays.Painter] as a shader: particles laid over the layer in order (straight alpha, as the
+ * compositor blends), each pixel at its centre, then the bolt. Arrays: uP (x, y, radius, opacity),
+ * uC (r, g, b, shape), uB the bolt's points.
+ */
+internal const val PARTICLES = HEAD + """
+uniform vec2 uSize;
+uniform float uN;
+uniform vec4 uP[32];
+uniform vec4 uC[32];
+uniform vec2 uB[13];
+uniform float uBolt;
+uniform float uFlash;
+uniform vec3 uBoltRgb;
+vec4 over(vec4 d, vec3 c, float a) {
+  if (a <= 0.0) return d;
+  float na = a + d.a * (1.0 - a);
+  return vec4((c * a + d.rgb * d.a * (1.0 - a)) / na, na);
+}
+float shape(float s, vec2 q) {
+  if (s > 1.5) {
+    float x = q.x * 1.2;
+    float y = -q.y * 1.2 + 0.25;
+    float k = x * x + y * y - 1.0;
+    return clamp(0.5 - (k * k * k - x * x * y * y * y) * 8.0, 0.0, 1.0);
+  }
+  if (s > 0.5) {
+    float core = clamp(1.0 - length(q) / 0.35, 0.0, 1.0);
+    float armH = clamp(1.0 - abs(q.y) / 0.1, 0.0, 1.0) * clamp(1.0 - abs(q.x), 0.0, 1.0);
+    float armV = clamp(1.0 - abs(q.x) / 0.1, 0.0, 1.0) * clamp(1.0 - abs(q.y), 0.0, 1.0);
+    return max(core, max(armH, armV));
+  }
+  return clamp(1.5 * (1.0 - length(q)), 0.0, 1.0);
+}
+float segd(vec2 p, vec2 a, vec2 b) {
+  vec2 v = b - a;
+  float k = clamp(dot(p - a, v) / max(dot(v, v), 1e-9), 0.0, 1.0);
+  return length(p - a - k * v);
+}
+void main() {
+  vec4 d = texture2D(uTexSampler, vTexSamplingCoord);
+  vec2 px = floor(vec2(vTexSamplingCoord.x, 1.0 - vTexSamplingCoord.y) * uSize) + 0.5;
+  for (int i = 0; i < 32; i++) {
+    if (float(i) >= uN) break;
+    vec4 p = uP[i];
+    vec4 c = uC[i];
+    if (p.w <= 0.0) continue;
+    float e = p.z * (c.w > 1.5 ? 1.4 : 1.0) + 1.0;
+    vec2 o = px - p.xy;
+    if (px.x - 0.5 < floor(p.x - e) || px.x - 0.5 > floor(p.x + e) || px.y - 0.5 < floor(p.y - e) || px.y - 0.5 > floor(p.y + e)) continue;
+    d = over(d, c.rgb, p.w * shape(c.w, o / p.z));
+  }
+  if (uBolt > 0.0 || uFlash > 0.0) {
+    float dist = 1e9;
+    for (int k = 0; k < 12; k++) dist = min(dist, segd(px, uB[k], uB[k + 1]));
+    float a = min(1.0, clamp(1.0 - dist / (0.0025 * uSize.y + 1.0), 0.0, 1.0) + 0.45 * exp(-dist / (0.015 * uSize.y)));
+    d = over(d, uBoltRgb, max(uFlash, uBolt * a));
+  }
+  gl_FragColor = d;
 }
 """

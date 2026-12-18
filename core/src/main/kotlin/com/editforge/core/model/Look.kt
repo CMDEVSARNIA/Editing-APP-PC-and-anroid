@@ -105,7 +105,12 @@ data class Adjust(
 /** Video effects (CapCut's "Effects" tab), each with an amount 0–1 unless [hasAmount] is false. */
 enum class EffectKind(val label: String, val hasAmount: Boolean = true, val defaultAmount: Double = 0.5,
                       /** Changes over time (runs on the clip's own clock; these are what an Effects-track clip offers). */
-                      val moving: Boolean = false, val hint: String = "") {
+                      val moving: Boolean = false, val hint: String = "",
+                      /**
+                       * Drawn over the picture ([Overlays]) rather than changing it: only on the Effects
+                       * track, where it covers the whole canvas.
+                       */
+                      val overlay: Boolean = false) {
     MIRROR("Mirror", hasAmount = false, defaultAmount = 1.0, hint = "Left half mirrored onto the right"),
     PIXELATE("Pixelate", defaultAmount = 0.4, hint = "Big square pixels"),
     BLUR("Blur", defaultAmount = 0.4, hint = "Soft focus"),
@@ -126,6 +131,12 @@ enum class EffectKind(val label: String, val hasAmount: Boolean = true, val defa
     SWING("Swing", moving = true, hint = "The camera rocks side to side"),
     RAINBOW("Rainbow", moving = true, hint = "A spectrum of colour sweeps across"),
     LIGHT_LEAK("Light leak", moving = true, hint = "Warm light drifts across, like film leaking light"),
+    ECHO("Echo", moving = true, hint = "Motion leaves fading trails"),
+    SNOW("Snow", moving = true, overlay = true, hint = "Snowflakes drift down"),
+    SPARKLE("Sparkles", moving = true, overlay = true, hint = "Stars twinkle across the picture"),
+    HEARTS("Hearts", moving = true, overlay = true, hint = "Hearts float up"),
+    FIREWORKS("Fireworks", moving = true, overlay = true, hint = "A burst of sparks every second"),
+    LIGHTNING("Lightning", moving = true, overlay = true, hint = "A bolt strikes every 1.5 s, with a flash"),
     /** Drawn last, over everything else (moving effects included), so the bars stay put. */
     BARS("Cinematic bars", hint = "Black bars top and bottom, widescreen style"),
 }

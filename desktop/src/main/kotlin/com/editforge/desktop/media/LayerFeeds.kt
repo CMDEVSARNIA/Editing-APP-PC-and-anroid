@@ -45,7 +45,7 @@ class LayerFeed(
  * reads as a raw video input; [open] returns its URL. Close it when the main ffmpeg is done.
  */
 class LayerFeeds(private val ff: Ffmpeg, private val dir: File) : AutoCloseable {
-    private class Running(val server: ServerSocket, val process: Process, val thread: Thread) {
+    private class Running(val server: ServerSocket, val process: Process?, val thread: Thread) {
         @Volatile var socket: Socket? = null
     }
 
@@ -66,12 +66,44 @@ class LayerFeeds(private val ff: Ffmpeg, private val dir: File) : AutoCloseable 
         return "tcp://127.0.0.1:${server.localPort}"
     }
 
+    /**
+     * Frames drawn here ([draw] gives frame n as [w]×[h] RGBA, n = 0 until [frames]), served like a
+     * layer for the main ffmpeg to read: the overlay effects (snow, sparkles…).
+     */
+    @Synchronized
+    fun generate(w: Int, h: Int, frames: Int, draw: (Int) -> ByteArray): String {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        lateinit var r: Running
+        val thread = Thread({
+            try {
+                r.server.accept().use { sock ->
+                    r.socket = sock
+                    val out = BufferedOutputStream(sock.getOutputStream(), 1 shl 20)
+                    for (n in 0 until frames) {
+                        val px = draw(n)
+                        check(px.size == w * h * 4)
+                        try { out.write(px) } catch (_: IOException) { return@use } // the main ffmpeg has all it needs
+                    }
+                    runCatching { out.flush() }
+                }
+            } catch (e: IOException) {
+                if (!closing) errors += "overlay: ${e.message}"
+            } catch (e: RuntimeException) {
+                errors += "overlay: $e"
+            }
+        }, "overlay-feed").apply { isDaemon = true }
+        r = Running(server, null, thread)
+        running += r
+        thread.start()
+        return "tcp://127.0.0.1:${server.localPort}"
+    }
+
     private fun pump(r: Running, feed: LayerFeed, log: File) {
         try {
             r.server.accept().use { sock ->
                 r.socket = sock
                 val out = BufferedOutputStream(sock.getOutputStream(), 1 shl 20)
-                val input = DataInputStream(BufferedInputStream(r.process.inputStream, 1 shl 20))
+                val input = DataInputStream(BufferedInputStream(r.process!!.inputStream, 1 shl 20))
                 val src = ByteArray(feed.srcW * feed.srcH * 4)
                 Warper(feed).use { w ->
                     var n = 0
@@ -83,7 +115,7 @@ class LayerFeeds(private val ff: Ffmpeg, private val dir: File) : AutoCloseable 
                 }
             }
             // The helper ended on its own: fine if it finished, worth reporting if it failed.
-            if (!closing && r.process.waitFor() != 0) {
+            if (!closing && r.process!!.waitFor() != 0) {
                 errors += "layer: " + runCatching { log.readText().trim().lines().takeLast(3).joinToString(" | ") }.getOrDefault("failed")
             }
         } catch (e: IOException) {
@@ -109,7 +141,7 @@ class LayerFeeds(private val ff: Ffmpeg, private val dir: File) : AutoCloseable 
         all.forEach { r ->
             runCatching { r.server.close() }
             runCatching { r.socket?.close() }
-            r.process.destroyForcibly()
+            r.process?.destroyForcibly()
         }
         all.forEach { it.thread.join(2000) }
     }

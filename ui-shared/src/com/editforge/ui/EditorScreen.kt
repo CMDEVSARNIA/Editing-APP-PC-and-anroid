@@ -165,7 +165,8 @@ fun EditorScreen(
                 }
                 InspectorTab.FILTERS -> FilterSection(c, editor)
                 InspectorTab.ADJUST -> AdjustSection(c, editor)
-                InspectorTab.EFFECTS -> VideoEffectsSection(c, editor, moving = engine?.movingEffects == true)
+                InspectorTab.EFFECTS -> VideoEffectsSection(c, editor, moving = engine?.movingEffects == true,
+                    overlays = engine?.movingEffects == true && project.track(c.trackId)?.kind == TrackKind.EFFECT)
                 InspectorTab.ANIMATION -> AnimationSection(c, editor)
             }
         }
