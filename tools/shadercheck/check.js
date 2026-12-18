@@ -38,7 +38,7 @@ const data = JSON.parse(fs.readFileSync('cases.json'));
       const all = Object.assign({ uR: [1,0,0], uG: [0,1,0], uB: [0,0,1], uAdd: 0, uSat: 1, uNoise: 0, uSeed: 0, uSize: [W, H], uPeriod: 0, uDark: 0 }, uniforms);
       for (const [k, v] of Object.entries(all)) {
         const l = gl.getUniformLocation(p, k); if (l === null) continue;
-        if (!Array.isArray(v)) gl.uniform1f(l, v); else if (k === 'uB') gl.uniform2fv(l, v); else if (v.length > 4) gl.uniform4fv(l, v); else if (v.length === 2) gl.uniform2fv(l, v); else if (v.length === 3) gl.uniform3fv(l, v); else gl.uniform4fv(l, v);
+        if (!Array.isArray(v)) gl.uniform1f(l, v); else if (v.length > 4) { if (k === 'uB') gl.uniform2fv(l, v); else gl.uniform4fv(l, v); } else if (v.length === 2) gl.uniform2fv(l, v); else if (v.length === 3) gl.uniform3fv(l, v); else gl.uniform4fv(l, v);
       }
       gl.viewport(0, 0, W, H); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
