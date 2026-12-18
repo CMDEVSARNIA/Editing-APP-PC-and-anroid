@@ -196,6 +196,19 @@ UI at phone size, the same composables the APK runs).
   older ones fainter (FFmpeg `tmix` on Windows; on the phone the earlier frames are kept on the GPU),
   so movement leaves trails. A Windows preview still with an echo renders the five frames before it
   first, so the trail shows while scrubbing too.
+- **Person effects (0.13, Windows and phone):** **Remove background** (only the person stays, so lower
+  tracks show through), **Blur background**, **Outline** (a white stroke around the person) and
+  **Clones** (a copy either side), under *Person* in a clip's Effects tab. The person is found on the
+  device itself, no upload: MediaPipe's selfie segmentation network (Apache 2.0, bundled, 221 KB) run by
+  a small pure-Kotlin interpreter in shared code (`core/…/person/Segmenter.kt`, about 50 ms a frame on
+  a PC), 12 times a second of footage, the first time a person effect is used on a clip (the Effects
+  tab shows the progress; an export waits for it). The masks are kept per file, so it happens once.
+  Each device works them out from the same footage with the same code, so nothing extra syncs. The
+  stroke, the clones' cut-out and the matte are drawn in Kotlin too (`PersonFx`); Windows feeds them to
+  FFmpeg (`alphamerge`, `overlay`, `gblur`), the phone uploads them as a texture for one shader, and
+  the WebGL check matches the two within a level. The interpreter matches a numpy reference
+  (`tools/segmodel/ref.py`) exactly on a test photo. Edges are as good as the network: soft hair,
+  and busy backgrounds (a flag, say) can leak in.
 - **How both apps get the same colours:** the filter and colour sliders are one function in shared
   code that becomes a 33×33×33 colour lookup table; Windows gives it to FFmpeg's `lut3d`, Android to
   Media3's `SingleColorLut`. The Windows tests check rendered pixels against that function. Spatial
@@ -357,8 +370,8 @@ each on Android + Windows, with library licenses).
 |---|---|---|
 | **0 · Foundations** ✅ | Model, sync, editor UI, brand, shared render plan, bundled LGPL FFmpeg | done |
 | **1 · MVP** ◐ | ✅ Real preview, H.264 export, media transfer between devices. Next: on-device Android testing, proxies, waveforms, fades, multi-layer compositing on Android, QR pairing + TLS | 1–2 months left |
-| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame, ✅ effects track and moving effects (shake, zoom pulse, flash, glitch, VHS, old film), ✅ a second set of effects (glow, fisheye, split screen, edge glow, negative, cinematic bars, strobe, swing, rainbow, light leak). ✅ overlays (snow, sparkles, hearts, fireworks, lightning) and echo trails. Next: person effects (outline, clone; need person cut-out), more transition kinds, LUT import, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
-| **3 · AI (on device)** ◐ | ✅ Auto captions on Windows (whisper.cpp), ✅ subtitle import / .srt export. Next: noise reduction, background removal, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
+| **2 · Creative** ◐ | ✅ Chroma key, ✅ camera tracking, ✅ position/scale/rotate, ✅ surface tracking + attach (pin/follow), ✅ multiple tracks, ✅ canvas ratio, ✅ background fill, ✅ keyframes, ✅ text styles and animations, ✅ filters, adjustments and effects. ✅ transitions (dissolve, dip to black, slide), ✅ export choices, ✅ sound fades, ✅ freeze frame, ✅ effects track and moving effects (shake, zoom pulse, flash, glitch, VHS, old film), ✅ a second set of effects (glow, fisheye, split screen, edge glow, negative, cinematic bars, strobe, swing, rainbow, light leak). ✅ overlays (snow, sparkles, hearts, fireworks, lightning) and echo trails, ✅ person effects (remove / blur background, outline, clones). Next: more transition kinds, LUT import, masks, blend modes, stickers, beat markers, auto-duck, loudness | 2–3 months |
+| **3 · AI (on device)** ◐ | ✅ Auto captions on Windows (whisper.cpp), ✅ subtitle import / .srt export. ✅ background removal (on-device person segmentation, both apps). Next: noise reduction, auto reframe, motion tracking; heavy jobs can run on the PC for the phone | 2–3 months |
 | **4 · Pro** | Stabilization, HEVC/AV1/HDR, caption translation, text-to-speech, upscaling, object removal, retouch, voice changer | 3+ months |
 | **5 · Beyond Wi-Fi** | Sync over the internet (Tailscale first, then a self-hostable relay) | 1–2 months |
 

@@ -122,13 +122,33 @@ class CatchUpTest {
         // Each effect is one or more shader steps; the second batch sits after grain, the moving ones
         // after that, bars last, as the Windows renderer chains them.
         fun steps(k: EffectKind) = lookEffects(Look().withEffect(k, k.defaultAmount)).size
-        // Overlays (snow…) aren't part of a look: they're their own layer (see the overlay test).
-        for (k in EffectKind.entries) assertTrue("${k.label} builds", if (k.overlay) steps(k) == 0 else steps(k) >= 1)
+        // Overlays (snow…) aren't part of a look: they're their own layer (see the overlay test). Person
+        // effects run on the footage itself, before the look (see the person test).
+        for (k in EffectKind.entries) assertTrue("${k.label} builds", if (k.overlay || k.person) steps(k) == 0 else steps(k) >= 1)
         val all = EffectKind.entries.fold(Look()) { acc, k -> acc.withEffect(k, k.defaultAmount) }
         val fx = lookEffects(all)
         assertEquals(EffectKind.entries.sumOf { steps(it) }, fx.size)
         // Gated (an Effects-track clip) they build the same.
         assertEquals(fx.size, lookEffects(all, 0, 0L..1_000_000L).size)
+    }
+
+    @Test fun personEffectsJoinOnceThePersonIsFound() = runBlocking {
+        val id = app.workspace.createProject("People", Canvas.Landscape)
+        val e = app.workspace.editor(id)
+        val pic = MediaImporter(app.contentResolver, app.media).import(e, resource("pic.png"))!!
+        val clip = e.addClip(e.snapshot().mainTrack!!.id, 0, 2_000_000, mediaId = pic.mediaId)
+        e.setLook(clip, Look().withEffect(EffectKind.CUTOUT, 1.0))
+        val engine = AndroidMediaEngine(app, app.media)
+        try {
+            fun personSteps() = engine.composition(e.snapshot(), 640, 360)!!.sequences
+                .flatMap { it.editedMediaItems }.flatMap { it.effects.videoEffects }.count { it is PersonEffect }
+            assertEquals("not found yet: drawn without", 0, personSteps())
+            engine.people.await(e.snapshot())
+            assertTrue("masks made from the picture", engine.people.masks(e.snapshot().media.first()) != null)
+            assertEquals("found: the clip gets its person step", 1, personSteps())
+        } finally {
+            engine.release()
+        }
     }
 
     @Test fun overlaysAreTheirOwnLayerAboveThePicture() = runBlocking {

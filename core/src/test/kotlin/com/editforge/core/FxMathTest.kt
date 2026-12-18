@@ -56,7 +56,7 @@ class FxMathTest {
     @Test
     fun newEffectsSaveAndLoad() {
         val l = EffectKind.entries.fold(Look()) { acc, k -> acc.withEffect(k, k.defaultAmount) }
-        assertEquals(EffectKind.BARS, l.effects.last().kind)
+        assertEquals(EffectKind.BARS, l.effects.last { !it.kind.person }.kind) // person effects run first, on the footage itself
         assertEquals(l, Look.decode(l.encode()))
         assertTrue(EffectKind.entries.filter { it.moving }.containsAll(listOf(EffectKind.STROBE, EffectKind.SWING, EffectKind.RAINBOW, EffectKind.LIGHT_LEAK)))
     }

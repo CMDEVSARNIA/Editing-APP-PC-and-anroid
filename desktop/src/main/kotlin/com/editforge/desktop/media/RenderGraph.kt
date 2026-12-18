@@ -23,6 +23,9 @@ import com.editforge.core.model.Project
 import com.editforge.core.model.RenderPlan
 import com.editforge.core.model.TextAlign
 import com.editforge.core.model.TextStyle
+import com.editforge.core.person.PersonFx
+import com.editforge.core.person.PersonMasks
+import com.editforge.core.person.Segmenter
 import java.io.File
 import java.util.Locale
 import kotlin.math.hypot
@@ -65,6 +68,8 @@ class RenderGraph(
      * can need up to a second of video decoded). Not for export.
      */
     private val keyframesOnly: Boolean = false,
+    /** A media file's person masks, if this device has worked them out (person effects are skipped until then). */
+    private val masks: (Media) -> PersonMasks? = { null },
 ) {
     val durationUs: Long get() = (toUs - fromUs).coerceAtLeast(1)
 
@@ -204,13 +209,18 @@ class RenderGraph(
                 if (rect != null) {
                     // The layer is decoded again by its own ffmpeg (see LayerFeed); this copy isn't needed.
                     if (src != "[${inp.index}:v]") filters += "${src}nullsink"
-                    placed(inputArgs(sp, media, file), "[0:v]" + holds(sp, media) + chroma(layer.clip), layer.clip, rect, inp.offUs, inp.lenUs, retime, "v$i", fade)
+                    val pp = person(layer.clip, media, sp, "pp$i")
+                    val feedInputs = inputArgs(sp, media, file) + (pp?.inputs?.flatten() ?: emptyList())
+                    placed(feedInputs, "[0:v]" + holds(sp, media) + chroma(layer.clip) + (pp?.chain?.invoke(pp.inputs.indices.map { "[${it + 1}:v]" }) ?: ""),
+                        layer.clip, rect, inp.offUs, inp.lenUs, retime, "v$i", fade)
                     filters += "[$last][v$i]overlay=x='0$shift':y=0:eof_action=pass:enable='between(t,${f(off)},${f(end)})'[o$i]"
                 } else {
                     // Chroma key and camera work in source time (t = 0 at the segment's first source frame), before retiming.
                     // The look runs on the frame at its final size (the canvas for camera clips, the fitted size otherwise).
                     val fit = fitInside(media.width, media.height).takeIf { !layer.clip.look.isEmpty && cam == null }
-                    filters += src + chroma(layer.clip) +
+                    val pp = person(layer.clip, media, sp, "pp$i")
+                    val personChain = pp?.let { p -> p.chain(p.inputs.map { args -> inputs += args; "[${inputCount++}:v]" }) } ?: ""
+                    filters += src + chroma(layer.clip) + personChain +
                         (if (cam != null) camera(cam, media, srcStart, (inp.lenUs * layer.clip.speed).toLong()) +
                             look(layer.clip, width, height, localS = (inp.offUs + fromUs - layer.clip.startUs) / 1e6) else "") +
                         retime +
@@ -563,6 +573,81 @@ class RenderGraph(
             }
         }
         return last
+    }
+
+    /** Mask feeds (input arguments) and the filters using them, given the feeds' input labels. */
+    private class PersonPart(val inputs: List<List<String>>, val chain: (List<String>) -> String)
+
+    /**
+     * Person effects ([PersonFx]) on the clip's own frames, right after the chroma key (source time,
+     * t = 0 at the segment's first frame). The layers come from Kotlin as [Segmenter.SIZE]² RGBA feeds
+     * (white, the layer in alpha), one frame per output frame, scaled up here; null when the clip has
+     * none or this device hasn't found the person in the footage yet.
+     */
+    private fun person(clip: Clip, media: Media, sp: ClipSpan, tag: String): PersonPart? {
+        val lk = clip.look
+        if (!PersonFx.active(lk) || media.width <= 0 || media.height <= 0 || media.kind == MediaKind.AUDIO) return null
+        val m = masks(media) ?: return null
+        val g = seg(sp)
+        val k = if (media.kind == MediaKind.IMAGE) 1.0 else clip.speed
+        val count = kotlin.math.ceil(g.lenUs * k / 1e6 * fps).toInt() + 2
+        val mw = media.width; val mh = media.height
+        val n = Segmenter.SIZE
+        // The feeds read the same moments; work each moment's layers out once.
+        val timeline = PersonFx.Timeline(lk, m, mw, mh)
+        val recent = object : LinkedHashMap<Int, ByteArray>(8, 0.75f, true) {
+            override fun removeEldestEntry(e: MutableMap.MutableEntry<Int, ByteArray>?) = size > 8
+        }
+        fun layersAt(i: Int): ByteArray = synchronized(recent) {
+            recent.getOrPut(i) {
+                timeline.at(if (media.kind == MediaKind.IMAGE) 0L else (g.srcUs + (i * 1e6 / fps - g.headPadUs * k).toLong()).coerceAtLeast(0))
+            }
+        }
+        val channels = buildList {
+            if (lk.effect(EffectKind.CLONES) != null || lk.effect(EffectKind.BLUR_BG) != null) add(0)
+            if (lk.effect(EffectKind.OUTLINE) != null) add(1)
+            if (lk.effect(EffectKind.CUTOUT) != null) add(2)
+        }
+        val inputs = channels.map { ch ->
+            val url = generate(n, n, count) { i -> PersonFx.layer(layersAt(i), ch) }
+            listOf("-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "${n}x$n", "-framerate", "$fps", "-i", url)
+        }
+        return PersonPart(inputs) { labels ->
+            val feed = channels.zip(labels).toMap()
+            val clones = lk.effect(EffectKind.CLONES); val blur = lk.effect(EffectKind.BLUR_BG)
+            val sb = StringBuilder("null[${tag}s0];")
+            fun scaled(ch: Int, out: String, alphaOnly: Boolean) =
+                sb.append("${feed[ch]}setsar=1,scale=$mw:$mh:flags=bilinear,format=rgba" + (if (alphaOnly) ",alphaextract" else "") + "[$out];")
+            // The matte goes to each step that needs it: clones twice, blur once.
+            val users = (if (clones != null) 2 else 0) + (if (blur != null) 1 else 0)
+            if (0 in feed) {
+                scaled(0, "${tag}m", true)
+                sb.append("[${tag}m]split=$users" + (1..users).joinToString("") { "[${tag}m$it]" } + ";")
+            }
+            if (1 in feed) scaled(1, "${tag}o", false)
+            if (2 in feed) scaled(2, "${tag}c", true)
+            var cur = 0
+            fun step(body: String) { sb.append(body.replace("IN", "[${tag}s$cur]").replace("OUT", "[${tag}s${cur + 1}]")); cur++ }
+            var matte = 1
+            step("INformat=yuva444pOUT;")
+            clones?.let { e ->
+                val dx = (PersonFx.cloneShift(e.amount) * mw).roundToInt()
+                val m1 = "[${tag}m${matte++}]"; val m2 = "[${tag}m${matte++}]"
+                step("INsplit=3[${tag}ka][${tag}kb][${tag}kc];[${tag}kb]${m1}alphamerge,split[${tag}kl][${tag}kr];" +
+                    "[${tag}ka][${tag}kl]overlay=x=-$dx:y=0:format=auto[${tag}k1];[${tag}k1][${tag}kr]overlay=x=$dx:y=0:format=auto[${tag}k2];" +
+                    "[${tag}kc]${m2}alphamerge[${tag}kp];[${tag}k2][${tag}kp]overlay=0:0:format=autoOUT;")
+            }
+            blur?.let { e ->
+                val sigma = Look.blurSigma(e.amount.coerceAtLeast(0.05), mh)
+                val m = "[${tag}m${matte++}]"
+                step("INsplit[${tag}ba][${tag}bb];[${tag}ba]gblur=sigma=${f(sigma)}[${tag}bc];[${tag}bb]${m}alphamerge[${tag}bp];" +
+                    "[${tag}bc][${tag}bp]overlay=0:0:format=autoOUT;")
+            }
+            if (1 in feed) step("IN[${tag}o]overlay=0:0:format=autoOUT;")
+            if (2 in feed) step("IN[${tag}c]alphamergeOUT;")
+            sb.append("[${tag}s$cur]format=yuva420p,")
+            sb.toString()
+        }
     }
 
     /** The look's colour grade as a .cube file in the work folder (red fastest, as the format wants). */

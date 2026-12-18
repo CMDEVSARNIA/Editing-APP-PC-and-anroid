@@ -165,8 +165,13 @@ fun EditorScreen(
                 }
                 InspectorTab.FILTERS -> FilterSection(c, editor)
                 InspectorTab.ADJUST -> AdjustSection(c, editor)
-                InspectorTab.EFFECTS -> VideoEffectsSection(c, editor, moving = engine?.movingEffects == true,
-                    overlays = engine?.movingEffects == true && project.track(c.trackId)?.kind == TrackKind.EFFECT)
+                InspectorTab.EFFECTS -> {
+                    val finding = engine?.personProgress?.collectAsState()?.value
+                    VideoEffectsSection(c, editor, moving = engine?.movingEffects == true,
+                        overlays = engine?.movingEffects == true && project.track(c.trackId)?.kind == TrackKind.EFFECT,
+                        person = engine?.personEffects == true && project.track(c.trackId)?.kind != TrackKind.EFFECT && c.mediaId != null,
+                        finding = c.mediaId?.let { finding?.get(it) })
+                }
                 InspectorTab.ANIMATION -> AnimationSection(c, editor)
             }
         }

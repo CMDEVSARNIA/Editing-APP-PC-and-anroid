@@ -69,7 +69,7 @@ class DesktopApp(dir: File = AppDirs.data, listen: Boolean = true) : AutoCloseab
 
     private fun useFfmpeg(f: Ffmpeg) {
         ffmpeg = f
-        _engine.value = DesktopMediaEngine(f, media, File(System.getProperty("user.home"), "Videos${File.separator}EditForge"))
+        _engine.value = DesktopMediaEngine(f, media, File(System.getProperty("user.home"), "Videos${File.separator}EditForge"), File(dataDir, "people"))
         reprobe()
     }
 

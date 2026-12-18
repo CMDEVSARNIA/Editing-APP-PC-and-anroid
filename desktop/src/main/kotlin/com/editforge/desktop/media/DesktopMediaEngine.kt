@@ -34,6 +34,10 @@ import com.editforge.ui.LayerSplit
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import com.editforge.core.person.PersonCache
+import com.editforge.core.person.PersonFrames
+import com.editforge.core.person.PersonMasks
+import com.editforge.core.person.Segmenter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,9 +65,15 @@ class DesktopMediaEngine(
     private val ff: Ffmpeg,
     private val media: MediaStore,
     private val exportDir: File,
+    /** Where found-person masks are kept between runs (null: a temporary folder). */
+    peopleDir: File? = null,
 ) : MediaEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val work: File = Files.createTempDirectory("editforge-render").toFile().apply { deleteOnExit() }
+    /** Person masks for person effects, found with FFmpeg-decoded frames. */
+    internal val people = PersonCache(peopleDir ?: File(work, "people"), scope) { m -> personFrames(m) }
+    override val personProgress: StateFlow<Map<String, Float>> get() = people.progress
+    override val personEffects = true
     /** Every text font next to the graphs (drawtext names them relatively); the default one is [font]. */
     private val font: File = run {
         for (f in com.editforge.core.model.TextFont.entries) File(work, f.file).outputStream().use { o ->
@@ -89,10 +99,13 @@ class DesktopMediaEngine(
 
     private class Seek(val project: Project, val timeUs: Long, val rough: Boolean)
     private val seeks = Channel<Seek>(Channel.CONFLATED)
+    @Volatile private var lastSeek: Seek? = null
     private var playJob: Job? = null
     private var exportProcess: Process? = null
 
     init {
+        // Masks just found: draw the paused frame again, now with its person effects.
+        scope.launch { people.version.collect { v -> if (v > 0 && !_playing.value) lastSeek?.let { seeks.trySend(Seek(it.project, it.timeUs, false)) } } }
         scope.launch {
             for (s in seeks) {
                 val p = s.project
@@ -106,6 +119,23 @@ class DesktopMediaEngine(
 
     private fun fileOf(m: Media): File? = m.sha256?.let { media.file(it) }
 
+    /** [m]'s frames at [PersonMasks.FPS] a second, [Segmenter.SIZE]² RGB, read from an FFmpeg pipe. */
+    private fun personFrames(m: Media): PersonFrames? {
+        val file = fileOf(m) ?: return null
+        val n = Segmenter.SIZE
+        val still = m.kind == MediaKind.IMAGE
+        val p = ff.start(listOf("-i", file.path) + (if (still) listOf("-frames:v", "1") else emptyList()) +
+            listOf("-vf", (if (still) "" else "fps=${PersonMasks.FPS},") + "scale=$n:$n:flags=bilinear", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"), work)
+        val input = DataInputStream(p.inputStream.buffered(1 shl 18))
+        return object : PersonFrames {
+            override fun frame(n0: Int): Triple<ByteArray, Int, Int>? {
+                val buf = ByteArray(n * n * 3)
+                return try { input.readFully(buf); Triple(buf, n, n) } catch (_: EOFException) { null }
+            }
+            override fun close() { p.destroyForcibly() }
+        }
+    }
+
     /** Decoder threads per input for still previews (0 = FFmpeg's choice; fewer measured no faster). */
     internal var stillThreads = 0
 
@@ -113,7 +143,8 @@ class DesktopMediaEngine(
                       threads: Int = 0, keyframesOnly: Boolean = false) =
         RenderGraph(p, ff::filterScript, ::fileOf, ff::hasAudio, from, to, w, h, p.canvas.fps, dir, font,
             feed = { f -> (feeds ?: error("no layer feeds for this render")).open(f) },
-            generate = { gw, gh, n, draw -> (feeds ?: error("no layer feeds for this render")).generate(gw, gh, n, draw) }, base = base, threads = threads, keyframesOnly = keyframesOnly)
+            generate = { gw, gh, n, draw -> (feeds ?: error("no layer feeds for this render")).generate(gw, gh, n, draw) }, base = base, threads = threads, keyframesOnly = keyframesOnly,
+            masks = { m -> people.masks(m) })
 
     private fun previewSize(p: Project) = RenderGraph.fit(p.canvas.width, p.canvas.height, 960, 540)
 
@@ -276,7 +307,10 @@ class DesktopMediaEngine(
 
     override fun seek(project: Project, timeUs: Long, rough: Boolean) {
         if (_playing.value) return
-        seeks.trySend(Seek(project, timeUs.coerceAtLeast(0), rough))
+        people.need(project)
+        val s = Seek(project, timeUs.coerceAtLeast(0), rough)
+        lastSeek = s
+        seeks.trySend(s)
     }
 
     override fun play(project: Project, fromUs: Long) {
@@ -285,6 +319,7 @@ class DesktopMediaEngine(
         _position.value = start
         _playing.value = true
         _problem.value = null
+        people.need(project)
         playJob = scope.launch {
             // A failed playback (bad file, FFmpeg error) stops playing and says why; it must never take the app down.
             try { runPlayback(project, start) }
@@ -360,6 +395,8 @@ class DesktopMediaEngine(
         val target = out
         _export.value = ExportState(0f, "Starting…")
         scope.launch {
+            // Person effects need the person found in their footage first.
+            people.await(project) { p -> _export.value = ExportState(0f, "Finding the person… ${(p * 100).toInt()}%") }
             val job = Files.createTempDirectory(work.toPath(), "export").toFile()
             for (f in com.editforge.core.model.TextFont.entries) File(work, f.file).copyTo(File(job, f.file), overwrite = true)
             val feeds = LayerFeeds(ff, job)
@@ -468,6 +505,7 @@ class DesktopMediaEngine(
 
     fun close() {
         pause()
+        people.close()
         scope.cancel()
         exportProcess?.destroyForcibly()
         work.deleteRecursively()

@@ -10,9 +10,9 @@ const data = JSON.parse(fs.readFileSync('cases.json'));
     const gl = canvas.getContext('webgl', { premultipliedAlpha: false, preserveDrawingBuffer: true, antialias: false });
     if (!gl) return { error: 'no webgl' };
     async function image(b64) { const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode(); return img; }
-    function tex(src) {
+    function tex(src, flip = true) {
       const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); // texture y up, as Media3's frames
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip); // texture y up, as Media3's frames (the person mask: top row first, as the app uploads it)
       if (src instanceof Image) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
       else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
@@ -53,7 +53,26 @@ const data = JSON.parse(fs.readFileSync('cases.json'));
     for (const name of Object.keys(data.shaders)) { try { program(name); logs[name] = 'ok'; } catch (e) { logs[name] = String(e); } }
     for (const c of data.cases) {
       const input = inputs[c.input || 'in'];
-      if (c.shader === 'BLUR2') {
+      if (c.person) {
+        const mask = tex(await image(data.layers), false);
+        const bind = (name, unit, t) => { const p = program(c.shader); gl.useProgram(p); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(gl.getUniformLocation(p, name), unit); };
+        let blurred = input;
+        if (c.person === 'blur') {
+          const [f1, t1] = fbo(); const [f2, t2] = fbo();
+          draw('BLUR', input, { uStep: [c.blur.step / W, 0], uSigma: c.blur.uSigma }, f1);
+          draw('BLUR', t1, { uStep: [0, c.blur.step / H], uSigma: c.blur.uSigma }, f2);
+          blurred = t2;
+        }
+        bind('uMask', 1, mask); if (c.shader === 'PERSON') bind('uBlurred', 2, blurred);
+        draw(c.shader, input, c.u, null);
+        if (c.person === 'cut') {
+          const r = read(); const ref = Uint8Array.from(atob(c.ref), ch => ch.charCodeAt(0));
+          let sum = 0, worst = 0;
+          for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const d = Math.abs(r.alpha[(H - 1 - y) * W + x] - ref[(y * W + x) * 4 + 3]); sum += d; worst = Math.max(worst, d); }
+          results.push({ name: c.name, meanDiff: +(sum / W / H).toFixed(2), worst });
+          continue;
+        }
+      } else if (c.shader === 'BLUR2') {
         const [f1, t1] = fbo();
         draw('BLUR', input, { uStep: [1 / W, 0], uSigma: c.u.uSigma }, f1);
         draw('BLUR', t1, { uStep: [0, 1 / H], uSigma: c.u.uSigma }, null);

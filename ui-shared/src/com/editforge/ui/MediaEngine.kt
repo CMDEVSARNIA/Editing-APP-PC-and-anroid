@@ -116,6 +116,12 @@ interface MediaEngine {
     /** True if it draws effect tracks and moving effects (shake, flash…); without it the editor doesn't offer them. */
     val movingEffects: Boolean get() = false
 
+    /** True if it draws person effects (remove background, outline…); without it the editor doesn't offer them. */
+    val personEffects: Boolean get() = false
+
+    /** Finding the person in footage for person effects, 0–1 by media id, while it runs. */
+    val personProgress: StateFlow<Map<String, Float>> get() = NoPeople
+
     /** Decodes small grayscale frames for camera tracking. */
     val frames: FrameSource
 
@@ -134,6 +140,7 @@ interface MediaEngine {
 
 private val NoProblem: StateFlow<String?> = kotlinx.coroutines.flow.MutableStateFlow(null)
 private val NoProject: StateFlow<Project?> = kotlinx.coroutines.flow.MutableStateFlow(null)
+private val NoPeople: StateFlow<Map<String, Float>> = kotlinx.coroutines.flow.MutableStateFlow(emptyMap())
 
 /**
  * [layer] is clip [clipId] alone (straight alpha) and [background] the frame without it, both as

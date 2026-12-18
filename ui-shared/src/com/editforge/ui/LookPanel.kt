@@ -112,16 +112,34 @@ fun AdjustSection(clip: Clip, editor: Editor) {
  * ones (shake, flash…), and where [overlays] (an Effects-track clip) the overlays (snow, sparkles…).
  */
 @Composable
-fun VideoEffectsSection(clip: Clip, editor: Editor, moving: Boolean = false, overlays: Boolean = false) {
+fun VideoEffectsSection(clip: Clip, editor: Editor, moving: Boolean = false, overlays: Boolean = false,
+                        /** Person effects (on a clip's own footage, so not on Effects-track clips). */
+                        person: Boolean = false,
+                        /** How far finding the person in this clip's footage has got (0–1), while it runs. */
+                        finding: Float? = null) {
     val lk = clip.look
     SectionLabel("Effects")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // Overlays (snow, sparkles…) cover the whole canvas, so they're offered on Effects-track clips only.
-        EffectKind.entries.filter { (moving || !it.moving) && (overlays || !it.overlay) }.forEach { k ->
+        EffectKind.entries.filter { (moving || !it.moving) && (overlays || !it.overlay) && !it.person }.forEach { k ->
             val on = lk.effect(k) != null
             FilterChip(on, { editor.setLook(clip.id, lk.withEffect(k, if (on) null else k.defaultAmount), if (on) "${k.label} off" else k.label) },
                 label = { Text(k.label) }, colors = chipColors)
         }
+    }
+    if (person) {
+        SectionLabel("Person")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            EffectKind.entries.filter { it.person }.forEach { k ->
+                val on = lk.effect(k) != null
+                FilterChip(on, { editor.setLook(clip.id, lk.withEffect(k, if (on) null else k.defaultAmount), if (on) "${k.label} off" else k.label) },
+                    label = { Text(k.label) }, colors = chipColors)
+            }
+        }
+        if (finding != null) Text("Finding the person in this clip… ${(finding * 100).toInt()}%", color = Mist, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 4.dp))
+        else if (lk.effects.none { it.kind.person }) Text("Finds the person in the clip by itself (on this device; a minute or so for a long clip).",
+            color = Mist, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
     }
     lk.effects.filter { it.kind.hasAmount }.forEach { fx ->
         KeySlider(fx.kind.label, fx.amount, 0.0..1.0) { editor.setLook(clip.id, lk.withEffect(fx.kind, it), fx.kind.label) }

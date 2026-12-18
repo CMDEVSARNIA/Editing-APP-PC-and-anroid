@@ -110,7 +110,12 @@ enum class EffectKind(val label: String, val hasAmount: Boolean = true, val defa
                        * Drawn over the picture ([Overlays]) rather than changing it: only on the Effects
                        * track, where it covers the whole canvas.
                        */
-                      val overlay: Boolean = false) {
+                      val overlay: Boolean = false,
+                      /**
+                       * Needs the person found in the clip ([com.editforge.core.person.PersonFx]): works on the
+                       * clip's own picture, so not on the Effects track.
+                       */
+                      val person: Boolean = false) {
     MIRROR("Mirror", hasAmount = false, defaultAmount = 1.0, hint = "Left half mirrored onto the right"),
     PIXELATE("Pixelate", defaultAmount = 0.4, hint = "Big square pixels"),
     BLUR("Blur", defaultAmount = 0.4, hint = "Soft focus"),
@@ -139,6 +144,11 @@ enum class EffectKind(val label: String, val hasAmount: Boolean = true, val defa
     LIGHTNING("Lightning", moving = true, overlay = true, hint = "A bolt strikes every 1.5 s, with a flash"),
     /** Drawn last, over everything else (moving effects included), so the bars stay put. */
     BARS("Cinematic bars", hint = "Black bars top and bottom, widescreen style"),
+    CLONES("Clones", person = true, hint = "Two copies of the person, either side of them"),
+    BLUR_BG("Blur background", person = true, hint = "The background blurred, the person sharp"),
+    OUTLINE("Outline", defaultAmount = 0.3, person = true, hint = "A white stroke around the person"),
+    CUTOUT("Remove background", hasAmount = false, defaultAmount = 1.0, person = true,
+        hint = "Only the person stays: lower tracks show through"),
 }
 
 data class VideoEffect(val kind: EffectKind, val amount: Double)

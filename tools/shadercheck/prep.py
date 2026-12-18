@@ -1,12 +1,15 @@
 import re, json, subprocess, math, base64
 import os
 R=os.path.join(os.path.dirname(os.path.abspath(__file__)),'../../app/src/main/java/com/editforge/android/')
-src=open(R+'Effects.kt').read()+open(R+'Moving.kt').read()+open(R+'MoreEffects.kt').read()+open(R+'Echo.kt').read()
+src=open(R+'Effects.kt').read()+open(R+'Moving.kt').read()+open(R+'MoreEffects.kt').read()+open(R+'Echo.kt').read()+open(R+'Person.kt').read()
 head=re.search(r'const val HEAD = """(.*?)"""', src, re.S).group(1)
 vert=re.search(r'const val VERTEX = """(.*?)"""', src, re.S).group(1)
 sh={}
 for name in ['COPY','CROP','GRADE','TRANSITION','RGB_SPLIT','BLUR','GLOW','LENS','SPLIT','NEGATIVE','ROTATE','LIGHT','BARS','EDGES','PARTICLES','ECHO']:
     sh[name]=head+re.search(r'const val %s = HEAD \+ """(.*?)"""'%name, src, re.S).group(1)
+mask_head=re.search(r'const val MASK_HEAD = HEAD \+ """(.*?)"""', src, re.S).group(1)
+for name in ['CLONES','PERSON']:
+    sh[name]=head+mask_head+re.search(r'const val %s = MASK_HEAD \+ """(.*?)"""'%name, src, re.S).group(1)
 W,H=320,180
 def ff(vf, t=0.0, inp='in.png', fmt='rgb24'):
     cmd=['ffmpeg','-loglevel','error','-loop','1','-i',inp,'-vf',f'format=yuv444p,setpts=PTS-STARTPTS+{t}/TB,{vf},format={fmt}','-frames:v','1','-f','rawvideo','-pix_fmt',fmt,'-']
@@ -84,8 +87,30 @@ eref=base64.b64encode(subprocess.run(['ffmpeg','-loglevel','error','-framerate',
   '-f','rawvideo','-pix_fmt','rgb24','-'],capture_output=True,check=True).stdout[-W*H*3:]).decode()
 frames={f'f{i}':base64.b64encode(open(f'f{i}.png','rb').read()).decode() for i in range(1,7)}
 cases.append(dict(name='echo', shader='ECHO', input='f6', textures={f'uH{j}':f'f{j+1}' for j in range(5)}, ref=eref, u={f'uW{j}':ew[j]/sum(ew) for j in range(6)}))
+# Person effects: the shaders with a made-up mask (soft ellipse, ring outline) vs the Windows filter chain (RenderGraph.person).
+import numpy as np
+from PIL import Image
+N=256
+yy,xx=np.mgrid[0:N,0:N]; d=np.hypot((xx+0.5-0.45*N)/(0.18*N),(yy+0.5-0.5*N)/(0.32*N))
+m0=np.clip((1.15-d)/0.3,0,1); ring=np.clip(1-np.abs(d-1.25)/0.12,0,1); cut=np.maximum(m0,ring)
+lay=np.stack([m0,ring,cut,np.ones_like(m0)],-1)
+Image.fromarray((lay*255+0.5).astype(np.uint8),'RGBA').save('layers.png')
+for i,ch in enumerate([m0,ring,cut]):
+    Image.fromarray(np.dstack([np.full((N,N,3),255,np.uint8),(ch*255+0.5).astype(np.uint8)]),'RGBA').save(f'm{i}.png')
+def ffp(graph, mask, fmt='rgb24'):
+    cmd=['ffmpeg','-loglevel','error','-i','in.png','-i',mask,'-filter_complex',graph+f',format={fmt}','-frames:v','1','-f','rawvideo','-pix_fmt',fmt,'-']
+    return base64.b64encode(subprocess.run(cmd,capture_output=True,check=True).stdout).decode()
+up=f'setsar=1,scale={W}:{H}:flags=bilinear,format=rgba'
+cases.append(dict(name='person outline', shader='PERSON', person='outline', ref=ffp(f'[1]{up}[o];[0]format=yuva444p[p];[p][o]overlay=0:0:format=auto','m1.png'), u={'uOutline':1,'uBlur':0,'uCut':0}))
+sig=0.6*0.025*H; sp_=max(1,sig/4)
+cases.append(dict(name='person blur background', shader='PERSON', person='blur', blur={'uSigma':sig/sp_,'step':sp_},
+  ref=ffp(f'[1]{up},alphaextract[m];[0]format=yuva444p,split[a][b];[a]gblur=sigma={sig}[c];[b][m]alphamerge[bp];[c][bp]overlay=0:0:format=auto','m0.png'), u={'uOutline':0,'uBlur':1,'uCut':0}))
+shift=0.16+0.18*0.5; dx=round(shift*W)
+cases.append(dict(name='person clones', shader='CLONES', person='clones', ref=ffp(f'[1]{up},alphaextract,split[m1][m2];[0]format=yuva444p,split=3[ka][kb][kc];[kb][m1]alphamerge,split[kl][kr];'
+  f'[ka][kl]overlay=x=-{dx}:y=0:format=auto[k1];[k1][kr]overlay=x={dx}:y=0:format=auto[k2];[kc][m2]alphamerge[kp];[k2][kp]overlay=0:0:format=auto','m0.png'), u={'uShift':shift}))
+cases.append(dict(name='person cut-out (alpha)', shader='PERSON', person='cut', ref=ffp(f'[1]{up},alphaextract[c];[0]format=yuva444p[p];[p][c]alphamerge','m2.png','rgba'), u={'uOutline':0,'uBlur':0,'uCut':1}))
 oc=os.path.join(os.path.dirname(os.path.abspath(__file__)),'../../core/build/overlay-cases.json')
 overlays=json.load(open(oc)) if os.path.isfile(oc) else []
-json.dump(dict(vert=vert, shaders=sh, W=W, H=H, overlays=overlays, frames=frames, input=base64.b64encode(open('in.png','rb').read()).decode(),
+json.dump(dict(layers=base64.b64encode(open('layers.png','rb').read()).decode(), vert=vert, shaders=sh, W=W, H=H, overlays=overlays, frames=frames, input=base64.b64encode(open('in.png','rb').read()).decode(),
    grey=base64.b64encode(open('grey.png','rb').read()).decode(), cases=cases), open('cases.json','w'))
 print(len(cases),'cases')

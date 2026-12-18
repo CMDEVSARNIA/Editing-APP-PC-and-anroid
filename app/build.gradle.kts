@@ -11,8 +11,8 @@ android {
         applicationId = "com.editforge"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.12.0"
+        versionCode = 23
+        versionName = "0.13.0"
     }
 
     signingConfigs {
@@ -60,6 +60,7 @@ dependencies {
     implementation(libs.media3.transformer)
     implementation(libs.media3.effect)
     implementation(libs.media3.common)
+    implementation(libs.media3.frames)
     testImplementation(libs.junit)
     // Runs the real import and preview code on the JVM (no emulator here): catches crashes before a phone does.
     testImplementation("org.robolectric:robolectric:4.16")

@@ -103,6 +103,13 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     override val drawsText = true
     override val transitions = true
     override val movingEffects = true
+    override val personEffects = true
+
+    /** Person masks for person effects (found on this phone; nothing extra syncs). */
+    internal val people = com.editforge.core.person.PersonCache(File(context.filesDir, "people"), scope) { m ->
+        fileOf(m)?.let { personFrames(context, m, it) }
+    }
+    override val personProgress: StateFlow<Map<String, Float>> get() = people.progress
 
     private var player: CompositionPlayer? = null
     private var loadedKey: Any? = null
@@ -224,6 +231,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     private fun look(p: Project, clip: Clip, m: Media, outW: Int, outH: Int): List<Effect> {
         val fx = mutableListOf<Effect>()
         clip.chroma?.let { fx += ChromaKeyEffect(it) }
+        // Person effects on the clip's own frames, once the person has been found in its footage.
+        if (com.editforge.core.person.PersonFx.active(clip.look) && m.kind != MediaKind.AUDIO) people.masks(m)?.let { fx += PersonEffect(clip, m, it) }
         val cam = clip.camera?.takeIf { m.kind == MediaKind.VIDEO && m.width > 0 && m.height > 0 }
         // The look runs on the picture itself (Windows: at its fitted/placed size); for camera clips on
         // the framed result, as on Windows, so a zoomed-in camera doesn't magnify blur or grain.
@@ -638,7 +647,8 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
 
     /** Loads [p] if it changed since last time; false if there is nothing to play. */
     private fun load(p: Project, atUs: Long): Boolean {
-        val key = p.copy(name = "") to RenderPlan.usedMedia(p).map { fileOf(it) != null }
+        people.need(p)
+        val key = p.copy(name = "") to (RenderPlan.usedMedia(p).map { fileOf(it) != null } + people.version.value)
         if (key == loadedKey) return true
         val (w, h) = previewSize(p)
         // Media3 checks a composition when it's set and throws on anything it dislikes; that must
@@ -723,6 +733,17 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
     override fun startExport(project: Project) {
         if (_export.value?.running == true) return
         pause()
+        // Person effects need the person found in their footage first.
+        if (people.pending(project).isNotEmpty() && missing(project).isEmpty()) {
+            _export.value = ExportState(0f, "Finding the person…")
+            exportJob = scope.launch {
+                people.await(project) { p -> _export.value = ExportState(0f, "Finding the person… ${(p * 100).toInt()}%") }
+                _export.value = null
+                if (people.pending(project).isEmpty()) startExport(project)
+                else _export.value = ExportState(0f, "Export failed", error = "Couldn't find the person in a clip.", running = false)
+            }
+            return
+        }
         val missing = missing(project)
         if (missing.isNotEmpty()) {
             _export.value = ExportState(0f, "Waiting for ${missing.size} file(s) from your other device", error = "Some media isn't on this phone yet.", running = false)
@@ -819,7 +840,17 @@ class AndroidMediaEngine(private val context: Context, private val media: MediaS
         runCatching { context.startActivity(Intent.createChooser(open, "Open video").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
+    init {
+        // Masks just found: rebuild the preview so the person effects show.
+        scope.launch {
+            people.version.collect { v ->
+                if (v > 0 && !_playing.value) shown?.let { p -> loadedKey = null; seek(p, _position.value) }
+            }
+        }
+    }
+
     fun release() {
+        people.close()
         pause()
         surface = null
         player?.release()
